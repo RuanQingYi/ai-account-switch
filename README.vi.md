@@ -55,13 +55,13 @@ npm install -g accsw
 Chạy trên máy đã đăng nhập GitHub (qua Git Credential Manager, `gh auth login && gh auth setup-git`, hoặc SSH key):
 
 ```powershell
-# HTTPS (Windows / macOS / Linux; thêm --allow-git=all trên npm 12+)
-npm install -g --allow-git=all git+https://github.com/RuanQingYi/ai-account-switch.git
+# HTTPS (Windows / macOS / Linux; thêm --allow-git và --allow-scripts trên npm 12+)
+npm install -g --allow-git=all --allow-scripts=accsw,koffi git+https://github.com/RuanQingYi/ai-account-switch.git
 ```
 
 ```bash
 # SSH (macOS / Linux / PowerShell có SSH key)
-npm install -g --allow-git=all git+ssh://git@github.com/RuanQingYi/ai-account-switch.git
+npm install -g --allow-git=all --allow-scripts=accsw,koffi git+ssh://git@github.com/RuanQingYi/ai-account-switch.git
 ```
 
 Hoặc dùng script cài đặt tự động qua `gh` (ưu tiên tải release `.tgz` build sẵn nếu có, ngược lại tự fallback sang `--allow-git=all git+https`):

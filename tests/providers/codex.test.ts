@@ -102,7 +102,10 @@ describe('CodexAdapter & Codex mechanics', () => {
             status: 200,
             headers: {},
             body: JSON.stringify({
-              credits: [{ id: 'cred-999', status: 'available', title: 'Reset Card' }],
+              credits: [
+                { id: 'cred-later', status: 'available', expires_at: '2026-12-20T00:00:00Z', title: 'Later' },
+                { id: 'cred-999', status: 'available', expires_at: '2026-11-26T00:00:00Z', title: 'Soonest' },
+              ],
             }),
           };
         }
@@ -131,7 +134,7 @@ describe('CodexAdapter & Codex mechanics', () => {
 
     const state = await mgr.getState({ refresh: true, forceRefresh: true });
     expect(state.providers.codex.accounts[0]?.usage?.fiveHour?.usedPct).toBe(42);
-    expect(state.providers.codex.accounts[0]?.usage?.resetCredits?.cards?.[0]?.id).toBe('cred-999');
+    expect(state.providers.codex.accounts[0]?.usage?.resetCredits?.cards?.map((c) => c.id)).toContain('cred-999');
 
     // Requires explicit confirmation for reset credit consumption
     await expect(

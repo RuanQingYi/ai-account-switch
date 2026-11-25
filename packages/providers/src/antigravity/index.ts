@@ -314,14 +314,47 @@ export class AntigravityAdapter implements ProviderAdapter {
     account: AccountRecord,
     payloadSerialized: string,
     opts: UsageFetchOptions,
-  ): Promise<{ snapshot: UsageSnapshot }> {
+  ): Promise<{ snapshot: UsageSnapshot; updatedPayloadSerialized?: string }> {
     if (opts.offline) {
       throw Object.assign(new Error('offline'), { code: 'offline' });
     }
     const parsed = parseAgyCredential(payloadSerialized);
-    const snapshot = await fetchAgyUsage(account.id, parsed, this.http);
+    let updatedPayloadSerialized: string | undefined;
+    const snapshot = await fetchAgyUsage(account.id, parsed, this.http, (refreshed) => {
+      try {
+        const doc = JSON.parse(parsed.rawJson) as {
+          token?: { access_token?: string; refresh_token?: string; expiry?: string };
+        };
+        if (doc && typeof doc === 'object' && doc.token) {
+          doc.token.access_token = refreshed.accessToken;
+          if (refreshed.refreshToken) doc.token.refresh_token = refreshed.refreshToken;
+          doc.token.expiry = refreshed.expiryIso;
+          updatedPayloadSerialized = JSON.stringify(doc);
+        }
+      } catch {
+        // non-fatal
+      }
+    });
     if (!snapshot.plan && account.plan) snapshot.plan = account.plan;
-    return { snapshot };
+    return { snapshot, updatedPayloadSerialized };
+  }
+
+  async syncLivePayloadIfActive(
+    account: AccountRecord,
+    vaultPayloadSerialized: string,
+  ): Promise<string | null> {
+    const live = await readLiveAgyCredential(this.osSecurity).catch(() => null);
+    if (!live || live.parsed.accountId !== account.id) return null;
+    const vaultParsed = parseAgyCredential(vaultPayloadSerialized);
+    const liveTok = live.parsed.tokenFile.token;
+    const vaultTok = vaultParsed.tokenFile.token;
+    if (liveTok.access_token === vaultTok.access_token && liveTok.refresh_token === vaultTok.refresh_token) {
+      return null;
+    }
+    const liveExp = liveTok.expiry ? Date.parse(liveTok.expiry) : 0;
+    const vaultExp = vaultTok.expiry ? Date.parse(vaultTok.expiry) : 0;
+    if (vaultExp > 0 && liveExp > 0 && liveExp < vaultExp) return null;
+    return live.parsed.rawJson;
   }
 
   async launchSession(account: AccountRecord, payloadSerialized: string, args: string[]): Promise<number> {

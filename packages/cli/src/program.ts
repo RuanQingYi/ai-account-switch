@@ -132,6 +132,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
     .description('List managed accounts and quota windows')
     .option('--all', 'Include detailed quota groups')
     .option('--active', 'Show only active accounts')
+    .option('--refresh', 'Force refresh usage from APIs bypassing cache TTL')
     .option('--offline', 'Local/cached mode (alias: --skip-api)')
     .option('--skip-api', 'Skip outbound usage API calls')
     .option('--live', 'Open interactive live TUI')
@@ -144,6 +145,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           opts: {
             all?: boolean;
             active?: boolean;
+            refresh?: boolean;
             offline?: boolean;
             skipApi?: boolean;
             live?: boolean;
@@ -157,7 +159,12 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
             return;
           }
           const offline = opts.offline || opts.skipApi;
-          const state = await manager.getState({ refresh: !offline, offline, provider });
+          const state = await manager.getState({
+            refresh: !offline,
+            forceRefresh: Boolean(opts.refresh) && !offline,
+            offline,
+            provider,
+          });
           if (opts.json) {
             emitJsonSuccess('list', provider ? state.providers[provider] : state);
             return;
@@ -867,18 +874,77 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           return;
         }
 
-        const results = [];
+        const activeId = reg.providers.antigravity.activeAccountId;
+        const results: Array<{
+          accountId: string;
+          email: string;
+          alias?: string;
+          active: boolean;
+          usage?: Awaited<ReturnType<typeof fetchAgyUsage>>;
+          error?: string;
+        }> = [];
         for (const acc of accounts) {
           const raw = await manager.vault.loadSecret('antigravity', acc.id);
-          if (!raw) continue;
-          const parsed = parseAgyCredential(raw);
-          results.push(await fetchAgyUsage(acc.id, parsed, manager.http));
+          if (!raw) {
+            if (!opts.all) {
+              throw new AccswError('credential_not_found', `Missing stored secret for ${acc.email}`);
+            }
+            results.push({
+              accountId: acc.id,
+              email: acc.email,
+              alias: acc.alias,
+              active: acc.id === activeId,
+              error: 'missing_secret',
+            });
+            continue;
+          }
+          try {
+            const parsed = parseAgyCredential(raw);
+            const snap = await fetchAgyUsage(acc.id, parsed, manager.http);
+            results.push({
+              accountId: acc.id,
+              email: acc.email,
+              alias: acc.alias,
+              active: acc.id === activeId,
+              usage: snap,
+            });
+          } catch (err) {
+            if (!opts.all) throw err;
+            results.push({
+              accountId: acc.id,
+              email: acc.email,
+              alias: acc.alias,
+              active: acc.id === activeId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
-        if (opts.json) emitJsonSuccess('agy usage', { accounts: results });
-        else {
-          for (const snap of results) {
-            process.stdout.write(`\nAccount: ${snap.accountId} (${snap.plan ?? '-'})\n`);
-            for (const g of snap.groups ?? []) {
+        const failedCount = results.filter((r) => r.error).length;
+        if (opts.json) {
+          emitJsonSuccess('agy usage', {
+            accounts: results.map((r) => ({
+              accountId: r.accountId,
+              email: r.email,
+              alias: r.alias,
+              active: r.active,
+              ...(r.usage ?? {}),
+              ...(r.error ? { error: r.error } : {}),
+            })),
+            failedCount,
+          });
+        } else {
+          if (failedCount > 0) {
+            process.stderr.write(`warning: quota lookup failed for ${failedCount} account(s)\n`);
+          }
+          for (const item of results) {
+            const label = item.alias ? `${item.alias} (${item.email})` : item.email;
+            const mark = item.active ? '●' : ' ';
+            if (item.error || !item.usage) {
+              process.stdout.write(`\n${mark} ${label}: (usage unavailable: ${item.error ?? 'unknown'})\n`);
+              continue;
+            }
+            process.stdout.write(`\n${mark} ${label} (${item.usage.plan ?? '-'})\n`);
+            for (const g of item.usage.groups ?? []) {
               process.stdout.write(
                 `  ${g.name}: 5h=${g.fiveHour ? `${g.fiveHour.remainingPct}%` : '-'} | weekly=${g.weekly ? `${g.weekly.remainingPct}%` : '-'}\n`,
               );

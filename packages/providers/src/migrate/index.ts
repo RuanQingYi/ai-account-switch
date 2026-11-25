@@ -15,7 +15,7 @@ import {
 } from '@accsw/core';
 import { parseAgyCredential } from '../antigravity/storage.js';
 import type { ClaudeSlotPayload } from '../claude/credentials.js';
-import { claudeLoginExpiresAtIso } from '../claude/credentials.js';
+import { claudeLoginExpiresAtIso, extractClaudeOAuthData } from '../claude/credentials.js';
 import { codexAccountIdFromRecordKey, parseCodexAuthJson } from '../codex/auth.js';
 
 export type MigrateSource = 'cswap' | 'codex-auth' | 'agy-auth' | 'all';
@@ -126,6 +126,86 @@ export async function runLegacyMigration(opts: {
   };
 }
 
+interface CswapSequenceAccount {
+  number: number;
+  email?: string;
+  uuid?: string;
+  organizationUuid?: string;
+  organizationName?: string;
+  alias?: string;
+  disabled?: boolean;
+  threshold?: number;
+  priority?: number;
+}
+
+function normalizeCswapSequenceAccounts(seq: {
+  sequence?: Array<number | string>;
+  accounts?:
+    | Array<Partial<CswapSequenceAccount>>
+    | Record<string, Partial<CswapSequenceAccount>>;
+}): CswapSequenceAccount[] {
+  if (!seq.accounts) return [];
+  if (Array.isArray(seq.accounts)) {
+    return seq.accounts.map((acc, idx) => ({
+      ...acc,
+      number: typeof acc.number === 'number' && Number.isFinite(acc.number) ? acc.number : idx + 1,
+    }));
+  }
+  if (typeof seq.accounts === 'object') {
+    const entries = seq.accounts;
+    const orderedKeys: string[] = [];
+    const seen = new Set<string>();
+    if (Array.isArray(seq.sequence)) {
+      for (const n of seq.sequence) {
+        const k = String(n);
+        if (Object.prototype.hasOwnProperty.call(entries, k) && !seen.has(k)) {
+          orderedKeys.push(k);
+          seen.add(k);
+        }
+      }
+    }
+    const rest = Object.keys(entries)
+      .filter((k) => !seen.has(k))
+      .sort((a, b) => Number(a) - Number(b));
+    orderedKeys.push(...rest);
+
+    return orderedKeys.map((k, idx) => {
+      const acc = entries[k] ?? {};
+      const parsedNum = Number(k);
+      const num =
+        typeof acc.number === 'number' && Number.isFinite(acc.number)
+          ? acc.number
+          : Number.isFinite(parsedNum)
+            ? parsedNum
+            : idx + 1;
+      return { ...acc, number: num };
+    });
+  }
+  return [];
+}
+
+export function decodeCswapCredentialRaw(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') return trimmed;
+  } catch {
+    // Try base64-encoded JSON used by cswap .creds-<N>-<email>.enc snapshots
+  }
+
+  try {
+    const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+    if (!decoded.startsWith('{')) return null;
+    const parsed = JSON.parse(decoded);
+    if (parsed && typeof parsed === 'object') return decoded;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function migrateFromCswap(
   dryRun: boolean,
   reg: Awaited<ReturnType<RegistryStore['load']>>,
@@ -140,15 +220,10 @@ async function migrateFromCswap(
 
   let seq: {
     activeAccountNumber?: number;
-    accounts?: Array<{
-      number: number;
-      email?: string;
-      uuid?: string;
-      alias?: string;
-      disabled?: boolean;
-      threshold?: number;
-      priority?: number;
-    }>;
+    sequence?: Array<number | string>;
+    accounts?:
+      | Array<Partial<CswapSequenceAccount>>
+      | Record<string, Partial<CswapSequenceAccount>>;
   };
   try {
     seq = JSON.parse(rawSeq) as typeof seq;
@@ -163,17 +238,21 @@ async function migrateFromCswap(
     return;
   }
 
-  for (const acc of seq.accounts ?? []) {
+  const accounts = normalizeCswapSequenceAccounts(seq);
+
+  for (const acc of accounts) {
     const email = (acc.email || `slot-${acc.number}@claude.local`).toLowerCase();
+    const encCredPath = path.join(root, 'credentials', `.creds-${acc.number}-${acc.email ?? ''}.enc`);
     const credPath = path.join(root, 'credentials', `.claude-credentials-${acc.number}-${acc.email ?? ''}.json`);
     const altCredPath = path.join(root, 'credentials', `${acc.number}.json`);
     const cfgPath = path.join(root, 'configs', `.claude-config-${acc.number}-${acc.email ?? ''}.json`);
     const altCfgPath = path.join(root, 'configs', `${acc.number}.json`);
 
-    const credRaw =
+    const rawFile =
+      (await fsp.readFile(encCredPath, 'utf8').catch(() => null)) ??
       (await fsp.readFile(credPath, 'utf8').catch(() => null)) ??
       (await fsp.readFile(altCredPath, 'utf8').catch(() => null));
-    if (!credRaw) {
+    if (!rawFile) {
       items.push({
         source: 'cswap',
         provider: 'claude',
@@ -181,6 +260,19 @@ async function migrateFromCswap(
         alias: acc.alias,
         status: 'skipped',
         reason: 'Missing credential snapshot file',
+      });
+      continue;
+    }
+
+    const credRaw = decodeCswapCredentialRaw(rawFile);
+    if (!credRaw) {
+      items.push({
+        source: 'cswap',
+        provider: 'claude',
+        email,
+        alias: acc.alias,
+        status: 'error',
+        reason: 'Unreadable or encrypted cswap credential snapshot',
       });
       continue;
     }
@@ -198,7 +290,10 @@ async function migrateFromCswap(
       }
     }
 
-    const seed = acc.uuid || `${email}:${acc.number}`;
+    const uuid = acc.uuid || oauthAccount?.accountUuid;
+    const orgUuid = acc.organizationUuid || oauthAccount?.organizationUuid;
+    const orgName = acc.organizationName || oauthAccount?.organizationName;
+    const seed = uuid ? `${uuid}:${orgUuid ?? ''}` : `${email}:${acc.number}`;
     const id = `cc_${crypto.createHash('sha256').update(seed).digest('hex').slice(0, 10)}`;
 
     if (reg.accounts.some((a) => a.provider === 'claude' && a.id === id)) {
@@ -214,14 +309,20 @@ async function migrateFromCswap(
     }
 
     if (!dryRun) {
+      const oauth = extractClaudeOAuthData(credRaw);
       const record: AccountRecord = {
         id,
         provider: 'claude',
         slot: registryStore.nextSlot(reg, 'claude'),
         email,
         alias: acc.alias,
+        displayName: orgName,
         authMethod: 'oauth',
-        externalIds: acc.uuid ? { accountUuid: acc.uuid } : {},
+        externalIds: {
+          ...(uuid ? { accountUuid: uuid } : {}),
+          ...(orgUuid ? { organizationUuid: orgUuid } : {}),
+        },
+        plan: oauth?.subscriptionType,
         disabled: acc.disabled,
         thresholdPct: acc.threshold,
         priorityTier: acc.priority,

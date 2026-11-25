@@ -179,4 +179,103 @@ describe('ClaudeAdapter & Claude mechanics', () => {
       else process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = prevSec;
     }
   });
+
+  it('syncs fresher live Claude token into vault before usage fetch and writes rotated active token back to live store', async () => {
+    const home = path.join(getAccswHome(), 'claude-sync-test');
+    const claudeDir = path.join(home, 'live-claude');
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = claudeDir;
+
+    await fsp.mkdir(claudeDir, { recursive: true });
+    // Capture account with an expired access token so fetchUsage will rotate it
+    await fsp.writeFile(
+      path.join(claudeDir, '.credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'at-old',
+          refreshToken: 'rt-old',
+          expiresAt: Date.now() - 60_000,
+          scopes: ['user:inference', 'user:profile'],
+        },
+        mcpOAuth: { keepServer: { token: 'shared-mcp-secret' } },
+      }),
+    );
+    await fsp.writeFile(
+      path.join(claudeDir, '.claude.json'),
+      JSON.stringify({
+        oauthAccount: { accountUuid: 'u-sync', emailAddress: 'sync@example.com' },
+      }),
+    );
+
+    const seenRefreshTokens: string[] = [];
+    const mockHttp: HttpTransport = {
+      async request(url, opts) {
+        if (url.includes('/oauth/token')) {
+          const body = JSON.parse(String(opts?.body ?? '{}')) as { refresh_token?: string };
+          seenRefreshTokens.push(body.refresh_token ?? '');
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              access_token: 'at-rotated',
+              refresh_token: 'rt-rotated',
+              expires_in: 3600,
+            }),
+          };
+        }
+        if (url.includes('/profile')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              account: { uuid: 'u-sync', email: 'sync@example.com' },
+              organization: { rate_limit_tier: 'default_claude_max_5x' },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            five_hour: { utilization: 10, resets_at: '2026-11-25T19:00:00Z' },
+          }),
+        };
+      },
+    };
+
+    const mgr = new AccountSwitchManager({
+      home: path.join(home, 'accsw'),
+      osSecurity: new MemoryOsSecurityBackend(),
+      http: mockHttp,
+    });
+
+    await mgr.captureCurrentAccount('claude', { alias: 'sync-acc' });
+
+    // Simulate Claude Code refreshing its own live credential independently before accsw polls
+    await fsp.writeFile(
+      path.join(claudeDir, '.credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'at-cli-expired',
+          refreshToken: 'rt-cli-fresher',
+          expiresAt: Date.now() - 10_000,
+          scopes: ['user:inference', 'user:profile'],
+        },
+        mcpOAuth: { keepServer: { token: 'shared-mcp-secret' } },
+      }),
+    );
+
+    await mgr.getState({ refresh: true, forceRefresh: true, provider: 'claude' });
+
+    // Must have synced the fresher live refresh token instead of consuming stale 'rt-old'
+    expect(seenRefreshTokens).toEqual(['rt-cli-fresher']);
+
+    // And must have written the newly rotated token back to live .credentials.json while preserving mcpOAuth
+    const liveAfter = JSON.parse(
+      await fsp.readFile(path.join(claudeDir, '.credentials.json'), 'utf8'),
+    );
+    expect(liveAfter.claudeAiOauth.accessToken).toBe('at-rotated');
+    expect(liveAfter.claudeAiOauth.refreshToken).toBe('rt-rotated');
+    expect(liveAfter.mcpOAuth).toEqual({ keepServer: { token: 'shared-mcp-secret' } });
+  });
 });

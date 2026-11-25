@@ -323,9 +323,77 @@ export class ClaudeAdapter implements ProviderAdapter {
       headerProbe: opts.claudeHeaderProbe,
       fableProbe: opts.claudeFableProbe,
     });
+    const needsProfilePlan =
+      !account.plan || /^[a-z]+$/.test(account.plan);
+    const activeOauth = extractClaudeOAuthData(payload.credentialsRaw);
+    if (needsProfilePlan && activeOauth?.accessToken && !isClaudeSetupToken(activeOauth)) {
+      const profile = await fetchClaudeProfile(activeOauth.accessToken, this.http);
+      if (profile?.planLabel) {
+        snapshot.plan = profile.planLabel;
+      }
+    }
     if (account.plan && !snapshot.plan) snapshot.plan = account.plan;
 
     return { snapshot, updatedPayloadSerialized };
+  }
+
+  async syncLivePayloadIfActive(
+    account: AccountRecord,
+    vaultPayloadSerialized: string,
+  ): Promise<string | null> {
+    const live = await readLiveClaudeCredentials(this.osSecurity).catch(() => ({ raw: null }));
+    if (!live.raw || looksLikeClaudeApiKey(live.raw)) return null;
+    const globalCfg = await readClaudeGlobalConfig().catch(() => null);
+    const oauthAccount = (globalCfg?.oauthAccount as ClaudeSlotPayload['oauthAccount']) ?? null;
+
+    // Verify live login matches this active account before syncing
+    const expectedUuid = account.externalIds.accountUuid;
+    const liveUuid = oauthAccount?.accountUuid;
+    if (expectedUuid && liveUuid && liveUuid !== expectedUuid) return null;
+    if (!expectedUuid && liveUuid) return null;
+
+    const vaultPayload = JSON.parse(vaultPayloadSerialized) as ClaudeSlotPayload;
+    const vaultOauth = extractClaudeOAuthData(vaultPayload.credentialsRaw);
+    const liveOauth = extractClaudeOAuthData(live.raw);
+    if (!liveOauth?.accessToken) return null;
+
+    const vaultExp = vaultOauth?.expiresAt ?? 0;
+    const liveExp = liveOauth.expiresAt ?? 0;
+    const changed =
+      liveOauth.accessToken !== vaultOauth?.accessToken ||
+      liveOauth.refreshToken !== vaultOauth?.refreshToken;
+    if (!changed || (vaultExp > 0 && liveExp > 0 && liveExp < vaultExp)) {
+      return null;
+    }
+
+    const updated: ClaudeSlotPayload = {
+      ...vaultPayload,
+      credentialsRaw: live.raw,
+      oauthAccount: oauthAccount ?? vaultPayload.oauthAccount,
+    };
+    return JSON.stringify(updated);
+  }
+
+  async persistActivePayload(
+    account: AccountRecord,
+    updatedPayloadSerialized: string,
+  ): Promise<void> {
+    const updated = JSON.parse(updatedPayloadSerialized) as ClaudeSlotPayload;
+    if (looksLikeClaudeApiKey(updated.credentialsRaw)) return;
+    await withClaudeLocks(
+      async () => {
+        const live = await readLiveClaudeCredentials(this.osSecurity);
+        const globalCfg = await readClaudeGlobalConfig().catch(() => null);
+        const oauthAccount = (globalCfg?.oauthAccount as ClaudeSlotPayload['oauthAccount']) ?? null;
+        const expectedUuid = account.externalIds.accountUuid;
+        if (expectedUuid && oauthAccount?.accountUuid && oauthAccount.accountUuid !== expectedUuid) {
+          return; // Active login changed concurrently; do not overwrite another account
+        }
+        const merged = mergeSharedCredentialFields(updated.credentialsRaw, live.raw);
+        await writeLiveClaudeCredentials(this.osSecurity, merged);
+      },
+      { home: this.home, includeConfigLock: false },
+    );
   }
 
   async launchSession(
