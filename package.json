@@ -23,7 +23,7 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "accsw": "./packages/cli/dist/bin.js"
+    "accsw": "packages/cli/dist/bin.js"
   },
   "files": [
     "packages/cli/dist/**/*.js",
