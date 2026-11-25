@@ -1,0 +1,62 @@
+{
+  "name": "ai-account-switch",
+  "version": "1.0.0",
+  "description": "Unified CLI, interactive TUI, and localhost Web UI to manage and switch accounts across Claude Code, Codex/Codext, and Google Antigravity.",
+  "license": "MIT",
+  "author": "NgThanhY <phing.25th7@gmail.com>",
+  "homepage": "https://github.com/RuanQingYi/ai-account-switch#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RuanQingYi/ai-account-switch.git"
+  },
+  "keywords": [
+    "cli",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "account-switcher",
+    "tui",
+    "ai-cli"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "accsw": "./packages/cli/dist/bin.js"
+  },
+  "files": [
+    "packages/cli/dist/**",
+    "packages/web/dist/**",
+    "scripts/prepare.mjs",
+    "README.md",
+    "README.vi.md",
+    "LICENSE"
+  ],
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "prepare": "node scripts/prepare.mjs",
+    "build": "npm run build --workspace=@accsw/core && npm run build --workspace=@accsw/providers && npm run build --workspace=@accsw/server && npm run build --workspace=@accsw/web && npm run build --workspace=@accsw/cli",
+    "typecheck": "npm run typecheck --workspace=@accsw/core && npm run typecheck --workspace=@accsw/providers && npm run typecheck --workspace=@accsw/server && npm run typecheck --workspace=@accsw/web && npm run typecheck --workspace=@accsw/cli",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dev:web": "npm run dev --workspace=@accsw/web",
+    "lint": "npm run typecheck",
+    "pack:release": "npm run build && npm pack"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "commander": "^15.1.0",
+    "hono": "^4.13.22",
+    "koffi": "^3.3.8",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.9",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}
