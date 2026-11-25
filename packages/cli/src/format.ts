@@ -1,9 +1,12 @@
 import {
   ALL_PROVIDERS,
   type AccswError,
+  type AutoSwitchEvent,
   type JsonEnvelope,
+  type ProviderId,
   type QuotaWindow,
   type SwitchResult,
+  type UsageSnapshot,
   accountDisplayLabel,
 } from '@accsw/core';
 import type {
@@ -12,27 +15,42 @@ import type {
   MigrateReport,
   SystemStateSnapshot,
 } from '@accsw/providers';
-
-const useColor =
-  process.env.NO_COLOR === undefined &&
-  Boolean(process.stdout.isTTY);
-
-const useUnicode =
-  process.platform !== 'win32' ||
-  Boolean(process.env.WT_SESSION) ||
-  process.env.TERM_PROGRAM === 'vscode';
+import {
+  PALETTE,
+  PROVIDER_THEME,
+  fg,
+  getTerminalWidth,
+  gradientText,
+  isColorEnabled,
+  isUnicodeEnabled,
+  padEndVis,
+  padStartVis,
+  pill,
+  planBadge,
+  quotaColor,
+  rainbowDivider,
+  rainbowText,
+  renderBanner,
+  renderBox,
+  renderQuotaBar,
+  truncateVis,
+  visibleWidth,
+  wrapPlainText,
+} from './ui-theme.js';
 
 export const GLYPHS = {
-  active: useUnicode ? '●' : '*',
-  cursor: '>',
-  ok: useUnicode ? '✓' : 'OK',
-  warn: useUnicode ? '!' : '!',
-  err: useUnicode ? 'x' : 'ERR',
-  sep: useUnicode ? '·' : ',',
+  active: isUnicodeEnabled() ? '●' : '*',
+  cursor: isUnicodeEnabled() ? '❯' : '>',
+  ok: isUnicodeEnabled() ? '✓' : 'OK',
+  warn: isUnicodeEnabled() ? '▲' : '!',
+  err: isUnicodeEnabled() ? '✗' : 'ERR',
+  sep: isUnicodeEnabled() ? '·' : ',',
+  arrow: isUnicodeEnabled() ? '→' : '->',
+  branch: isUnicodeEnabled() ? '↳' : '->',
 };
 
 export function ansi(code: string, text: string): string {
-  if (!useColor) return text;
+  if (!isColorEnabled()) return text;
   return `\x1b[${code}m${text}\x1b[0m`;
 }
 
@@ -49,129 +67,494 @@ export function formatCountdown(iso?: string, nowMs = Date.now()): string | null
   return `${mins}m`;
 }
 
-export function formatQuotaCell(win: QuotaWindow | undefined, stale?: boolean): string {
-  if (!win) return '-';
+export function formatQuotaCell(
+  win: QuotaWindow | undefined,
+  stale?: boolean,
+  opts?: { barSlots?: number; compact?: boolean },
+): string {
+  if (!win) return fg(PALETTE.dim, '—');
   const rem = Math.round(win.remainingPct);
   const cd = formatCountdown(win.resetsAt);
-  const star = stale || win.stale ? '*' : '';
-  const pace = win.aheadOfPace ? ' !pace' : '';
-  return `${rem}% left${cd ? ` (${cd})` : ''}${star}${pace}`;
+  const color = quotaColor(rem);
+  const barSlots = opts?.barSlots ?? 6;
+  const bar = barSlots > 0 ? `${renderQuotaBar(rem, barSlots)} ` : '';
+  const pctStr = fg(color, padStartVis(`${rem}%`, 4), { bold: true });
+  const cdStr = cd ? fg(PALETTE.muted, ` (${cd})`) : '';
+  const star = stale || win.stale ? fg(PALETTE.warn, '*') : '';
+  const pace = win.aheadOfPace ? fg(PALETTE.orange, ' !pace', { bold: true }) : '';
+  return `${bar}${pctStr}${cdStr}${star}${pace}`;
 }
 
-export function renderTable(headers: string[], rows: string[][]): string {
-  const widths = headers.map((h, i) =>
-    Math.max(h.length, ...rows.map((r) => (r[i] ?? '').length)),
-  );
-  const formatRow = (cols: string[]) =>
-    cols.map((c, i) => c.padEnd(widths[i] ?? 0)).join('  ').trimEnd();
+export function renderTable(
+  headers: string[],
+  rows: string[][],
+  opts?: { gap?: number; maxWidths?: Array<number | undefined> },
+): string {
+  const gap = opts?.gap ?? 2;
+  const spacer = ' '.repeat(gap);
+  const colCount = headers.length;
+  const widths = headers.map((h, i) => {
+    const natural = Math.max(visibleWidth(h), ...rows.map((r) => visibleWidth(r[i] ?? '')));
+    const cap = opts?.maxWidths?.[i];
+    return cap ? Math.min(natural, cap) : natural;
+  });
 
-  const headerLine = ansi('1', formatRow(headers));
-  const sepLine = widths.map((w) => '-'.repeat(w)).join('  ');
+  const formatRow = (cols: string[]) =>
+    cols
+      .slice(0, colCount)
+      .map((c, i) => {
+        const w = widths[i] ?? 0;
+        const val = visibleWidth(c) > w ? truncateVis(c, w) : c;
+        return i === colCount - 1 ? val : padEndVis(val, w);
+      })
+      .join(spacer)
+      .trimEnd();
+
+  const headerLine = formatRow(headers.map((h) => fg(PALETTE.cyan, h, { bold: true })));
+  const sepChar = isUnicodeEnabled() ? '─' : '-';
+  const sepLine = fg(
+    PALETTE.dim,
+    widths.map((w) => sepChar.repeat(Math.max(1, w))).join(spacer),
+  );
   const bodyLines = rows.map((r) => formatRow(r));
   return [headerLine, sepLine, ...bodyLines].join('\n');
 }
 
+function accountFlagsAndExtras(row: AccountWithUsage): string {
+  const parts: string[] = [];
+  const fable = row.usage?.scopedModels?.find((s) => s.name.toLowerCase() === 'fable');
+  if (fable) {
+    const rem = Math.round(fable.remainingPct);
+    parts.push(fg(quotaColor(rem), `Fable ${rem}%`));
+  }
+  const rc = row.usage?.resetCredits?.availableCount;
+  if (typeof rc === 'number' && rc > 0) {
+    parts.push(fg(PALETTE.gold, `+${rc} reset`));
+  }
+  if (row.account.disabled) parts.push(fg(PALETTE.muted, 'disabled'));
+  if (row.account.quarantined) parts.push(fg(PALETTE.err, 'relogin!', { bold: true }));
+  if (row.account.thresholdPct !== undefined) parts.push(fg(PALETTE.blue, `th:${row.account.thresholdPct}%`));
+  if (row.account.priorityTier !== undefined) parts.push(fg(PALETTE.violet, `p:${row.account.priorityTier}`));
+  if (row.usage?.error) parts.push(fg(PALETTE.err, `err:${row.usage.error}`));
+  return parts.length > 0 ? parts.join(fg(PALETTE.dim, ' · ')) : fg(PALETTE.dim, '—');
+}
+
 export function renderProviderRows(
   rows: AccountWithUsage[],
-  opts?: { showProvider?: boolean },
+  opts?: {
+    provider?: ProviderId;
+    displayName?: string;
+    showProvider?: boolean;
+    showAllGroups?: boolean;
+    width?: number;
+  },
 ): string {
-  if (rows.length === 0) return '  (no stored accounts)';
+  const boxWidth = opts?.width ?? Math.min(getTerminalWidth(), 124);
+  const innerW = boxWidth - 4;
+  const provId = opts?.provider ?? rows[0]?.account.provider;
+  const theme = provId ? PROVIDER_THEME[provId] : { accent: PALETTE.cyan, secondary: PALETTE.violet, icon: '✦' };
+
+  if (rows.length === 0) {
+    const emptyLine = fg(PALETTE.muted, '  (no stored accounts — run `accsw add` or `accsw login`)');
+    if (!opts?.displayName) return emptyLine;
+    return renderBox([emptyLine], {
+      title: gradientText(`${theme.icon} ${opts.displayName}`, theme.accent, theme.secondary, true),
+      subtitle: fg(PALETTE.dim, '0 accounts'),
+      width: boxWidth,
+      borderFrom: theme.accent,
+      borderTo: theme.secondary,
+    });
+  }
+
+  const barSlots = innerW >= 106 ? 6 : innerW >= 88 ? 4 : 0;
   const headers = [
     '#',
     ...(opts?.showProvider ? ['PROVIDER'] : []),
     'ACCOUNT',
     'PLAN',
-    '5H',
+    '5H QUOTA',
     'WEEKLY',
-    'FLAGS',
+    'INFO',
   ];
-  const tableRows = rows.map((row) => {
-    const marker = row.active ? ansi('33;1', `${GLYPHS.active} ${row.rowNumber}`) : `  ${row.rowNumber}`;
-    const label = accountDisplayLabel(row.account);
-    const flags: string[] = [];
-    if (row.account.disabled) flags.push('disabled');
-    if (row.account.quarantined) flags.push('quarantined');
-    if (row.account.thresholdPct !== undefined) flags.push(`th:${row.account.thresholdPct}%`);
-    if (row.account.priorityTier !== undefined) flags.push(`p:${row.account.priorityTier}`);
-    if (row.usage?.error) flags.push(`err:${row.usage.error}`);
 
-    return [
+  // Dynamically budget account column width so the entire table fits neatly inside the box
+  const fixedEstimate = (opts?.showProvider ? 13 : 0) + 5 + 10 + (barSlots > 0 ? 44 : 30) + 12;
+  const maxAccountW = Math.max(24, Math.min(46, innerW - fixedEstimate));
+
+  const tableRows: string[][] = [];
+  const groupSubLines = new Map<number, string[]>();
+
+  rows.forEach((row, idx) => {
+    const numStr = String(row.rowNumber);
+    const marker = row.active
+      ? `${fg(PALETTE.gold, GLYPHS.active, { bold: true })} ${fg(PALETTE.gold, numStr, { bold: true })}`
+      : `  ${fg(PALETTE.muted, numStr)}`;
+    const rawLabel = accountDisplayLabel(row.account);
+    const trimmedLabel = truncateVis(rawLabel, maxAccountW);
+    const label = row.active
+      ? gradientText(trimmedLabel, theme.accent, theme.secondary, true)
+      : fg(PALETTE.text, trimmedLabel);
+
+    const plan = planBadge(row.usage?.plan || row.account.plan);
+    const fiveH = formatQuotaCell(row.usage?.fiveHour, row.usage?.stale, { barSlots });
+    const weekly = formatQuotaCell(row.usage?.weekly, row.usage?.stale, { barSlots });
+    const info = accountFlagsAndExtras(row);
+
+    tableRows.push([
       marker,
-      ...(opts?.showProvider ? [row.account.provider] : []),
-      row.active ? ansi('36', label) : label,
-      row.usage?.plan || row.account.plan || '-',
-      formatQuotaCell(row.usage?.fiveHour, row.usage?.stale),
-      formatQuotaCell(row.usage?.weekly, row.usage?.stale),
-      flags.join(', ') || '-',
-    ];
+      ...(opts?.showProvider ? [fg(PROVIDER_THEME[row.account.provider].accent, row.account.provider)] : []),
+      label,
+      plan,
+      fiveH,
+      weekly,
+      info,
+    ]);
+
+    if (opts?.showAllGroups && row.usage?.groups && row.usage.groups.length > 0) {
+      const sub: string[] = [];
+      for (const g of row.usage.groups) {
+        const gName = padEndVis(fg(PALETTE.muted, `    ${GLYPHS.branch} ${truncateVis(g.name, 26)}`), 32);
+        const g5 = g.fiveHour ? formatQuotaCell(g.fiveHour, row.usage.stale, { barSlots: Math.max(0, barSlots - 1) }) : fg(PALETTE.dim, '—');
+        const g7 = g.weekly ? formatQuotaCell(g.weekly, row.usage.stale, { barSlots: Math.max(0, barSlots - 1) }) : fg(PALETTE.dim, '—');
+        sub.push(`${gName}  5h: ${padEndVis(g5, 22)}  7d: ${g7}`);
+      }
+      groupSubLines.set(idx, sub);
+    }
   });
-  return renderTable(headers, tableRows);
+
+  const tableLines = renderTable(headers, tableRows, { gap: 2 }).split('\n');
+  const bodyLines: string[] = [tableLines[0]!, tableLines[1]!];
+  for (let i = 0; i < rows.length; i++) {
+    bodyLines.push(tableLines[i + 2]!);
+    const subs = groupSubLines.get(i);
+    if (subs) bodyLines.push(...subs);
+  }
+
+  if (!opts?.displayName) {
+    return bodyLines.join('\n');
+  }
+
+  const activeCount = rows.filter((r) => r.active).length;
+  const subtitle = fg(
+    PALETTE.muted,
+    `${rows.length} account${rows.length === 1 ? '' : 's'}${activeCount > 0 ? ` ${GLYPHS.sep} ${activeCount} active` : ''}`,
+  );
+  return renderBox(bodyLines, {
+    title: gradientText(`${theme.icon} ${opts.displayName}`, theme.accent, theme.secondary, true),
+    subtitle,
+    width: boxWidth,
+    borderFrom: theme.accent,
+    borderTo: theme.secondary,
+  });
 }
 
 export function renderStatusOverview(state: SystemStateSnapshot): string {
-  const lines: string[] = [];
-  lines.push(ansi('1', `AI Account Switch (offline=${state.settings.offlineMode})`));
-  lines.push('');
+  const width = Math.min(getTerminalWidth(), 118);
+  const modePill = state.settings.offlineMode
+    ? pill('OFFLINE', PALETTE.warn, [20, 14, 6])
+    : pill('LIVE API', PALETTE.ok, [8, 22, 16]);
+  const totalAccounts = ALL_PROVIDERS.reduce((sum, p) => sum + state.providers[p].accounts.length, 0);
+
+  const out: string[] = [];
+  out.push(
+    renderBanner(
+      'AI ACCOUNT SWITCH · MISSION CONTROL',
+      `${totalAccounts} accounts  ${modePill}`,
+      0,
+    ),
+  );
+  out.push('');
+
+  const barSlots = width >= 102 ? 8 : 5;
+  const provLines: string[] = [];
   for (const pid of ALL_PROVIDERS) {
     const prov = state.providers[pid];
+    const theme = PROVIDER_THEME[pid];
     const active = prov.accounts.find((a) => a.active);
-    const header = ansi('1;36', `[${prov.displayName}]`);
+    const titleCol = padEndVis(
+      gradientText(`${theme.icon} ${prov.displayName}`, theme.accent, theme.secondary, true),
+      18,
+    );
+
     if (!active) {
-      lines.push(`${header} active: (none) | stored: ${prov.accounts.length}`);
-    } else {
-      const label = accountDisplayLabel(active.account);
-      const fiveH = formatQuotaCell(active.usage?.fiveHour, active.usage?.stale);
-      const wk = formatQuotaCell(active.usage?.weekly, active.usage?.stale);
-      lines.push(
-        `${header} ${ansi('33', GLYPHS.active)} ${label} | plan: ${active.usage?.plan || active.account.plan || '-'} | 5h: ${fiveH} | 7d: ${wk}`,
+      provLines.push(
+        `${titleCol}  ${fg(PALETTE.muted, '(no active account)')}  ${fg(PALETTE.dim, `stored: ${prov.accounts.length}`)}`,
       );
+      continue;
+    }
+
+    const label = gradientText(truncateVis(accountDisplayLabel(active.account), 54), theme.accent, theme.secondary, true);
+    const badge = planBadge(active.usage?.plan || active.account.plan);
+    const countTag = fg(PALETTE.dim, `[${prov.accounts.length} stored]`);
+    provLines.push(`${titleCol}  ${fg(PALETTE.gold, GLYPHS.active, { bold: true })} ${label}  ${badge}  ${countTag}`);
+
+    const f5 = formatQuotaCell(active.usage?.fiveHour, active.usage?.stale, { barSlots });
+    const f7 = formatQuotaCell(active.usage?.weekly, active.usage?.stale, { barSlots });
+    const extras: string[] = [];
+    const fable = active.usage?.scopedModels?.find((s) => s.name.toLowerCase() === 'fable');
+    if (fable) extras.push(fg(quotaColor(Math.round(fable.remainingPct)), `Fable ${Math.round(fable.remainingPct)}%`));
+    const rc = active.usage?.resetCredits?.availableCount;
+    if (typeof rc === 'number' && rc > 0) extras.push(fg(PALETTE.gold, `Reset Credits: ${rc}`));
+    const extraStr = extras.length > 0 ? `   ${fg(PALETTE.dim, GLYPHS.sep)} ${extras.join(' · ')}` : '';
+
+    provLines.push(
+      `${' '.repeat(20)}${fg(PALETTE.muted, '5H')} ${padEndVis(f5, 28)}  ${fg(PALETTE.muted, '7D')} ${f7}${extraStr}`,
+    );
+    if (pid !== ALL_PROVIDERS[ALL_PROVIDERS.length - 1]) {
+      provLines.push(fg(PALETTE.dim, (isUnicodeEnabled() ? '─' : '-').repeat(width - 4)));
     }
   }
+
+  out.push(
+    renderBox(provLines, {
+      title: rainbowText('ACTIVE PROVIDERS', 0.1, true),
+      width,
+      rainbowBorder: true,
+    }),
+  );
+
   if (state.alerts.length > 0) {
-    lines.push('');
-    lines.push(ansi('33;1', `Alerts (${state.alerts.length}):`));
+    out.push('');
+    const alertLines: string[] = [];
     for (const a of state.alerts) {
-      lines.push(`  ${GLYPHS.warn} [${a.severity}] ${a.title}: ${a.detail}`);
+      const tag =
+        a.severity === 'critical'
+          ? pill('CRIT', PALETTE.err, [255, 255, 255])
+          : pill('WARN', PALETTE.warn, [24, 16, 4]);
+      const wrapped = wrapPlainText(`${a.title}: ${a.detail}`, Math.max(30, width - 16));
+      alertLines.push(`${tag} ${fg(PALETTE.text, wrapped[0] ?? '')}`);
+      for (const extra of wrapped.slice(1)) {
+        alertLines.push(`       ${fg(PALETTE.muted, extra)}`);
+      }
     }
+    out.push(
+      renderBox(alertLines, {
+        title: gradientText(`${GLYPHS.warn} HEALTH ALERTS (${state.alerts.length})`, PALETTE.orange, PALETTE.err, true),
+        width,
+        borderFrom: PALETTE.orange,
+        borderTo: PALETTE.err,
+      }),
+    );
   }
-  return lines.join('\n');
+
+  return out.join('\n');
 }
 
 export function renderSwitchResult(res: SwitchResult): string {
-  const action = res.switched
-    ? `${GLYPHS.ok} Switched ${res.provider} -> ${res.toLabel}`
-    : `${res.provider} already active (${res.toLabel}${res.reason ? `: ${res.reason}` : ''})`;
-  const impactNote =
+  const width = Math.min(getTerminalWidth(), 98);
+  const theme = PROVIDER_THEME[res.provider];
+  const statusPill = res.switched
+    ? pill('SWITCHED', PALETTE.ok, [8, 22, 16])
+    : pill('ACTIVE', PALETTE.cyan, [8, 18, 28]);
+
+  const headline = res.switched
+    ? `${statusPill} ${gradientText(res.provider.toUpperCase(), theme.accent, theme.secondary, true)} ${fg(PALETTE.muted, GLYPHS.arrow)} ${fg(PALETTE.text, res.toLabel, { bold: true })}`
+    : `${statusPill} ${gradientText(res.provider.toUpperCase(), theme.accent, theme.secondary, true)} already on ${fg(PALETTE.text, res.toLabel, { bold: true })}${res.reason ? fg(PALETTE.muted, ` (${res.reason})`) : ''}`;
+
+  const impactPill =
     res.impact === 'hot'
-      ? 'Hot-applied (no restart needed).'
+      ? pill('HOT-APPLIED', PALETTE.ok, [8, 22, 16])
       : res.impact === 'relaunch_desktop'
-        ? 'CLI switched; Desktop swap deferred (re-run with --relaunch).'
-        : 'Restart running CLI/Desktop session to apply.';
-  const lines = [action, `  Impact: ${impactNote}`];
-  for (const w of res.warnings) lines.push(`  Warning: ${w}`);
-  return lines.join('\n');
+        ? pill('RELAUNCH DESKTOP', PALETTE.warn, [24, 16, 4])
+        : pill('RESTART CLI', PALETTE.blue, [255, 255, 255]);
+
+  const impactDesc =
+    res.impact === 'hot'
+      ? fg(PALETTE.muted, 'Live credentials updated seamlessly (no restart needed).')
+      : res.impact === 'relaunch_desktop'
+        ? fg(PALETTE.muted, 'CLI switched; re-run with --relaunch to apply Desktop profile.')
+        : fg(PALETTE.muted, 'New CLI/Desktop sessions will use this account immediately.');
+
+  const lines = [headline, `${impactPill} ${impactDesc}`];
+  for (const w of res.warnings) {
+    lines.push(`${fg(PALETTE.warn, `${GLYPHS.warn} Warning:`)} ${fg(PALETTE.text, w)}`);
+  }
+
+  return renderBox(lines, {
+    title: gradientText(`${theme.icon} ACCOUNT SWITCH`, theme.accent, theme.secondary, true),
+    width,
+    borderFrom: theme.accent,
+    borderTo: theme.secondary,
+  });
 }
 
 export function renderDoctorReport(report: DoctorReport): string {
-  const headers = ['STATUS', 'CHECK', 'DETAIL'];
-  const rows = report.checks.map((c) => [c.status.toUpperCase(), c.label, c.detail]);
-  return `Platform: ${report.platform} | Security: ${report.osSecurityKind}\n\n${renderTable(headers, rows)}`;
+  const width = Math.min(getTerminalWidth(), 120);
+  const okCount = report.checks.filter((c) => c.status === 'ok').length;
+  const warnCount = report.checks.filter((c) => c.status === 'warn').length;
+  const errCount = report.checks.filter((c) => c.status === 'error').length;
+
+  const summary = [
+    `${fg(PALETTE.muted, 'Platform:')} ${fg(PALETTE.cyan, report.platform, { bold: true })}`,
+    `${fg(PALETTE.muted, 'Security:')} ${fg(PALETTE.violet, report.osSecurityKind, { bold: true })}`,
+    `${fg(PALETTE.ok, `${GLYPHS.ok} ${okCount} ok`)}` +
+      (warnCount ? `  ${fg(PALETTE.warn, `${GLYPHS.warn} ${warnCount} warn`)}` : '') +
+      (errCount ? `  ${fg(PALETTE.err, `${GLYPHS.err} ${errCount} err`)}` : ''),
+  ].join(`   ${fg(PALETTE.dim, GLYPHS.sep)}   `);
+
+  const checkColW = 28;
+  const statusColW = 8;
+  const detailMaxW = Math.max(30, width - 4 - statusColW - checkColW - 4);
+  const lines: string[] = [summary, rainbowDivider(width - 4, 0.15)];
+
+  for (const c of report.checks) {
+    const badge =
+      c.status === 'ok'
+        ? pill('OK', PALETTE.ok, [8, 22, 16])
+        : c.status === 'warn'
+          ? pill('WARN', PALETTE.warn, [24, 16, 4])
+          : pill('ERR', PALETTE.err, [255, 255, 255]);
+    const wrapped = wrapPlainText(c.detail, detailMaxW);
+    lines.push(
+      `${padEndVis(badge, statusColW)}  ${padEndVis(fg(PALETTE.text, truncateVis(c.label, checkColW), { bold: true }), checkColW)}  ${fg(PALETTE.muted, wrapped[0] ?? '')}`,
+    );
+    for (const cont of wrapped.slice(1)) {
+      lines.push(`${' '.repeat(statusColW + 2 + checkColW + 2)}${fg(PALETTE.dim, cont)}`);
+    }
+  }
+
+  return renderBox(lines, {
+    title: rainbowText('✦ ACCSW DOCTOR · SYSTEM DIAGNOSTICS ✦', 0, true),
+    width,
+    rainbowBorder: true,
+  });
 }
 
 export function renderMigrateReport(report: MigrateReport): string {
-  const mode = report.dryRun ? 'DRY-RUN' : 'APPLIED';
+  const width = Math.min(getTerminalWidth(), 118);
+  const modePill = report.dryRun
+    ? pill('DRY-RUN', PALETTE.warn, [24, 16, 4])
+    : pill('APPLIED', PALETTE.ok, [8, 22, 16]);
+
   if (report.items.length === 0) {
-    return `[${mode}] No legacy cswap, codex-auth, or agy-auth stores found.`;
+    return renderBox(
+      [`${modePill} ${fg(PALETTE.muted, 'No legacy cswap, codex-auth, or agy-auth stores found.')}`],
+      { title: rainbowText('LEGACY MIGRATION', 0.2, true), width, rainbowBorder: true },
+    );
   }
+
+  const summary =
+    `${modePill}  ${fg(PALETTE.ok, `Imported: ${report.importedCount}`, { bold: true })}  ` +
+    `${fg(PALETTE.warn, `Skipped: ${report.skippedCount}`)}  ` +
+    `${fg(report.errorCount > 0 ? PALETTE.err : PALETTE.dim, `Errors: ${report.errorCount}`)}`;
+
   const headers = ['SOURCE', 'PROVIDER', 'ACCOUNT', 'STATUS', 'NOTE'];
-  const rows = report.items.map((i) => [
-    i.source,
-    i.provider,
-    i.alias ? `${i.alias} (${i.email})` : i.email,
-    i.status,
-    i.reason ?? '-',
-  ]);
-  return `[${mode}] Imported: ${report.importedCount}, Skipped: ${report.skippedCount}, Errors: ${report.errorCount}\n\n${renderTable(headers, rows)}`;
+  const rows = report.items.map((i) => {
+    const statusStyled =
+      i.status === 'imported'
+        ? fg(PALETTE.ok, `${GLYPHS.ok} imported`, { bold: true })
+        : i.status === 'skipped'
+          ? fg(PALETTE.warn, `${GLYPHS.sep} skipped`)
+          : fg(PALETTE.err, `${GLYPHS.err} error`, { bold: true });
+    return [
+      fg(PALETTE.cyan, i.source),
+      fg(PROVIDER_THEME[i.provider].accent, i.provider),
+      fg(PALETTE.text, i.alias ? `${i.alias} (${i.email})` : i.email),
+      statusStyled,
+      fg(PALETTE.muted, i.reason ?? '—'),
+    ];
+  });
+
+  const table = renderTable(headers, rows, {
+    gap: 2,
+    maxWidths: [12, 13, 38, 12, Math.max(18, width - 85)],
+  }).split('\n');
+
+  return renderBox([summary, rainbowDivider(width - 4, 0.2), ...table], {
+    title: rainbowText('✦ LEGACY MIGRATION REPORT ✦', 0.2, true),
+    width,
+    rainbowBorder: true,
+  });
+}
+
+export interface AgyUsageDisplayItem {
+  accountId: string;
+  email: string;
+  alias?: string;
+  active: boolean;
+  usage?: UsageSnapshot;
+  error?: string;
+}
+
+export function renderAgyUsageReport(items: AgyUsageDisplayItem[]): string {
+  const width = Math.min(getTerminalWidth(), 118);
+  const theme = PROVIDER_THEME.antigravity;
+  const barSlots = width >= 100 ? 8 : 5;
+  const lines: string[] = [];
+
+  items.forEach((item, idx) => {
+    const label = item.alias ? `${item.alias} (${item.email})` : item.email;
+    const mark = item.active ? fg(PALETTE.gold, GLYPHS.active, { bold: true }) : fg(PALETTE.dim, '○');
+    const nameStyled = item.active
+      ? gradientText(label, theme.accent, theme.secondary, true)
+      : fg(PALETTE.text, label, { bold: true });
+    const badge = item.usage?.plan ? `  ${planBadge(item.usage.plan)}` : '';
+    const activePill = item.active ? `  ${pill('ACTIVE', PALETTE.gold, [20, 14, 4])}` : '';
+    lines.push(`${mark} ${nameStyled}${badge}${activePill}`);
+
+    if (item.error || !item.usage) {
+      lines.push(`    ${fg(PALETTE.err, `${GLYPHS.err} usage unavailable: ${item.error ?? 'unknown'}`)}`);
+    } else if (!item.usage.groups || item.usage.groups.length === 0) {
+      lines.push(`    ${fg(PALETTE.muted, '(no quota groups reported)')}`);
+    } else {
+      for (const g of item.usage.groups) {
+        const gName = padEndVis(fg(PALETTE.cyan, `    ${GLYPHS.branch} ${truncateVis(g.name, 24)}`), 30);
+        const f5 = formatQuotaCell(g.fiveHour, item.usage.stale, { barSlots });
+        const f7 = formatQuotaCell(g.weekly, item.usage.stale, { barSlots });
+        lines.push(`${gName}  ${fg(PALETTE.muted, '5H')} ${padEndVis(f5, 28)}  ${fg(PALETTE.muted, '7D')} ${f7}`);
+      }
+    }
+
+    if (idx < items.length - 1) {
+      lines.push(fg(PALETTE.dim, (isUnicodeEnabled() ? '─' : '-').repeat(width - 4)));
+    }
+  });
+
+  const failed = items.filter((i) => i.error).length;
+  const sub = fg(
+    PALETTE.muted,
+    `${items.length} account${items.length === 1 ? '' : 's'}${failed > 0 ? ` · ${failed} unavailable` : ''}`,
+  );
+  return renderBox(lines, {
+    title: gradientText(`${theme.icon} ANTIGRAVITY QUOTA MATRIX`, theme.accent, theme.secondary, true),
+    subtitle: sub,
+    width,
+    borderFrom: theme.accent,
+    borderTo: theme.secondary,
+  });
+}
+
+export function renderAutoEvent(ev: AutoSwitchEvent): string {
+  const theme = PROVIDER_THEME[ev.provider];
+  const time = fg(PALETTE.dim, ev.ts.slice(11, 19));
+  const prov = padEndVis(gradientText(ev.provider.toUpperCase(), theme.accent, theme.secondary, true), 12);
+  const badge =
+    ev.event === 'switch'
+      ? pill('SWITCH', PALETTE.ok, [8, 22, 16])
+      : ev.event === 'all-exhausted'
+        ? pill('EXHAUSTED', PALETTE.err, [255, 255, 255])
+        : pill('KEEP', PALETTE.blue, [255, 255, 255]);
+  const reason = ev.reason ? fg(PALETTE.muted, ev.reason) : '';
+  return `${time}  ${prov}  ${badge}  ${reason}`;
+}
+
+export function renderInfoBox(
+  title: string,
+  lines: string[],
+  opts?: { provider?: ProviderId; subtitle?: string; width?: number },
+): string {
+  const width = opts?.width ?? Math.min(getTerminalWidth(), 108);
+  const theme = opts?.provider ? PROVIDER_THEME[opts.provider] : undefined;
+  return renderBox(lines, {
+    title: theme
+      ? gradientText(`${theme.icon} ${title}`, theme.accent, theme.secondary, true)
+      : rainbowText(`✦ ${title} ✦`, 0.1, true),
+    subtitle: opts?.subtitle ? fg(PALETTE.muted, opts.subtitle) : undefined,
+    width,
+    borderFrom: theme?.accent,
+    borderTo: theme?.secondary,
+    rainbowBorder: !theme,
+  });
 }
 
 export function emitJsonSuccess<T>(command: string, data: T): void {

@@ -204,12 +204,17 @@ export function mapClaudePlanLabel(
   subscriptionStatus?: string,
 ): string | undefined {
   if (subscriptionStatus === 'canceled') return 'Free';
+  const org = (orgType ?? '').toLowerCase();
   const t = (tier ?? '').toLowerCase();
+  // Check organization type BEFORE rate_limit_tier: Claude Team/Enterprise seats often carry
+  // high rate-limit tiers like `default_claude_max_5x` while still being Team/Enterprise plans.
+  if (org === 'claude_enterprise' || org.includes('enterprise')) return 'Enterprise';
+  if (org === 'claude_team' || org.includes('team')) return 'Team';
   if (t.includes('max_20x') || t.includes('ultra')) return 'Ultra';
   if (t.includes('max_5x') || t.includes('max')) return 'Max 5x';
   if (t.includes('pro')) return 'Pro';
-  if (orgType === 'claude_team' || t.includes('team')) return 'Team';
-  if (orgType === 'claude_enterprise' || t.includes('enterprise')) return 'Enterprise';
+  if (t.includes('team')) return 'Team';
+  if (t.includes('enterprise')) return 'Enterprise';
   if (t.includes('free')) return 'Free';
   return undefined;
 }
