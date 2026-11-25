@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { MemoryOsSecurityBackend, getAccswHome } from '../../packages/core/src/index.js';
-import { AccountSwitchManager } from '../../packages/providers/src/index.js';
+import { AccountSwitchManager, decodeCswapCredentialRaw } from '../../packages/providers/src/index.js';
 
 function encryptAgyFixture(plaintext: string, keyBuf: Buffer): string {
   const prefix = 'agy-auth-encrypted:v1:';
@@ -112,5 +112,94 @@ describe('Legacy migrators & doctor', () => {
 
     const doctor = await mgr.doctor();
     expect(doctor.checks.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('migrates cswap 1.2 object-map sequence.json and base64 .creds-*.enc snapshots with ClaudeAdapter-compatible IDs', async () => {
+    const root = path.join(getAccswHome(), 'migrate-cswap-v12');
+    const cswapDir = path.join(root, 'cswap-v12');
+    process.env.ACCSW_MIGRATE_CSWAP_DIR = cswapDir;
+
+    await fsp.mkdir(path.join(cswapDir, 'credentials'), { recursive: true });
+    await fsp.mkdir(path.join(cswapDir, 'configs'), { recursive: true });
+    await fsp.writeFile(
+      path.join(cswapDir, 'sequence.json'),
+      JSON.stringify({
+        activeAccountNumber: 1,
+        sequence: [1, 2],
+        accounts: {
+          '1': {
+            email: 'c1@team.example',
+            uuid: 'uuid-1',
+            organizationUuid: 'org-1',
+            organizationName: 'Team Alpha',
+            alias: 'slot-one',
+          },
+          '2': {
+            email: 'c2@team.example',
+            uuid: 'uuid-2',
+            organizationUuid: 'org-2',
+            organizationName: 'Team Beta',
+            alias: 'slot-two',
+          },
+        },
+      }),
+    );
+
+    const cred1 = JSON.stringify({
+      claudeAiOauth: { accessToken: 'at1', refreshToken: 'rt1', subscriptionType: 'max' },
+    });
+    const cred2 = JSON.stringify({
+      claudeAiOauth: { accessToken: 'at2', refreshToken: 'rt2', subscriptionType: 'pro' },
+    });
+    await fsp.writeFile(
+      path.join(cswapDir, 'credentials', '.creds-1-c1@team.example.enc'),
+      Buffer.from(cred1, 'utf8').toString('base64'),
+    );
+    await fsp.writeFile(
+      path.join(cswapDir, 'credentials', '.creds-2-c2@team.example.enc'),
+      Buffer.from(cred2, 'utf8').toString('base64'),
+    );
+    await fsp.writeFile(
+      path.join(cswapDir, 'configs', '.claude-config-1-c1@team.example.json'),
+      JSON.stringify({
+        oauthAccount: {
+          accountUuid: 'uuid-1',
+          emailAddress: 'c1@team.example',
+          organizationUuid: 'org-1',
+          organizationName: 'Team Alpha',
+        },
+      }),
+    );
+
+    expect(decodeCswapCredentialRaw(cred1)).toBe(cred1);
+    expect(decodeCswapCredentialRaw(Buffer.from(cred2, 'utf8').toString('base64'))).toBe(cred2);
+    expect(decodeCswapCredentialRaw('not-valid-base64-json!!!')).toBeNull();
+
+    const mgr = new AccountSwitchManager({
+      home: path.join(root, 'accsw'),
+      osSecurity: new MemoryOsSecurityBackend(),
+    });
+
+    const dry = await mgr.migrateFromLegacy('cswap', true);
+    expect(dry.importedCount).toBe(2);
+    expect(dry.errorCount).toBe(0);
+
+    const real = await mgr.migrateFromLegacy('cswap', false);
+    expect(real.importedCount).toBe(2);
+    expect(real.errorCount).toBe(0);
+
+    const rerun = await mgr.migrateFromLegacy('cswap', false);
+    expect(rerun.importedCount).toBe(0);
+    expect(rerun.skippedCount).toBe(2);
+
+    const state = await mgr.getState();
+    const accounts = state.providers.claude.accounts.map((r) => r.account);
+    expect(accounts).toHaveLength(2);
+    const expectedId1 = `cc_${crypto.createHash('sha256').update('uuid-1:org-1').digest('hex').slice(0, 10)}`;
+    expect(accounts[0]?.id).toBe(expectedId1);
+    expect(accounts[0]?.alias).toBe('slot-one');
+    expect(accounts[0]?.displayName).toBe('Team Alpha');
+    expect(accounts[0]?.externalIds.organizationUuid).toBe('org-1');
+    expect(state.providers.claude.activeAccountId).toBe(expectedId1);
   });
 });

@@ -67,6 +67,7 @@ export async function fetchAgyUsage(
   accountId: string,
   cred: ParsedAgyCredential,
   http: HttpTransport,
+  onTokenRefreshed?: (refreshed: { accessToken: string; refreshToken: string; expiryIso: string }) => void,
 ): Promise<UsageSnapshot> {
   let accessToken = cred.tokenFile.token.access_token?.trim() || '';
   if (!accessToken || cred.accessTokenExpired) {
@@ -80,6 +81,7 @@ export async function fetchAgyUsage(
       http,
     });
     accessToken = refreshed.accessToken;
+    onTokenRefreshed?.(refreshed);
   }
 
   const project = cred.projectId || (await resolveDefaultAgyProjectId());

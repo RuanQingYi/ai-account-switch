@@ -48,4 +48,12 @@ export interface ProviderAdapter {
     updatedPayloadSerialized?: string;
     quarantined?: string;
   }>;
+  syncLivePayloadIfActive?(
+    account: AccountRecord,
+    vaultPayloadSerialized: string,
+  ): Promise<string | null>;
+  persistActivePayload?(
+    account: AccountRecord,
+    updatedPayloadSerialized: string,
+  ): Promise<void>;
 }

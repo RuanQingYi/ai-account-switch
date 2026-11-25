@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { type HttpTransport, MemoryOsSecurityBackend, getAccswHome } from '../../packages/core/src/index.js';
 import {
+  AGY_OAUTH_HASHES,
   AccountSwitchManager,
   discoverAgyOAuthClientsFromBuffer,
   parseAgyCredential,
@@ -135,13 +136,39 @@ describe('AntigravityAdapter', () => {
     expect(row?.usage?.fiveHour?.group).toBe('Claude and GPT models');
   });
 
-  it('validates SHA-256 discovery contract and credential parsing', () => {
+  it('validates SHA-256 discovery contract, 64-char hash constants, and Go .rodata non-NUL-terminated secrets', () => {
     const fakeCred = parseAgyCredential(
       makeAgyTokenJson({ email: 'a@b.com', sub: 'sub-x', authMethod: 'consumer' }),
     );
     expect(fakeCred.accountId.startsWith('acct_')).toBe(true);
     const emptyDiscover = discoverAgyOAuthClientsFromBuffer(Buffer.from('no clients here'));
     expect(emptyDiscover.consumer).toBeUndefined();
-    expect(crypto.createHash('sha256').update('test').digest('hex')).toHaveLength(64);
+    expect(emptyDiscover.gcp).toBeUndefined();
+
+    for (const digest of Object.values(AGY_OAUTH_HASHES)) {
+      expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    }
+
+    const sha = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+    const fakeConsumerId = '111111111111-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.apps.googleusercontent.com';
+    const fakeConsumerSecret = 'GOCSPX-1234567890abcdefghijklmnopqr'; // 7 + 28 = 35 chars
+    const fakeGcpId = '222222222222-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.apps.googleusercontent.com';
+    const fakeGcpSecret = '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'; // 7 + 28 = 35 chars
+
+    // Simulate Go .rodata where string constants are packed back-to-back with no NUL separator
+    const packedBinary = Buffer.from(
+      `prefix${fakeConsumerId}nextStr${fakeConsumerSecret}TrailingGoSymbol123` +
+        `mid${fakeGcpId}other${fakeGcpSecret}MoreRodataBytes`,
+      'latin1',
+    );
+    const found = discoverAgyOAuthClientsFromBuffer(packedBinary, {
+      clientId: sha(fakeConsumerId),
+      clientSecretV1: sha(fakeConsumerSecret),
+      clientSecretV2: sha('unused-v2'),
+      gcpClientId: sha(fakeGcpId),
+      gcpClientSecret: sha(fakeGcpSecret),
+    });
+    expect(found.consumer).toEqual({ clientId: fakeConsumerId, clientSecret: fakeConsumerSecret });
+    expect(found.gcp).toEqual({ clientId: fakeGcpId, clientSecret: fakeGcpSecret });
   });
 });

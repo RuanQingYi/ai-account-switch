@@ -57,12 +57,16 @@ if (-not $installedViaRelease) {
   }
   Write-Host "Installing accsw from $gitUrl..." -ForegroundColor Cyan
   $prevAllowGit = $env:npm_config_allow_git
+  $prevAllowScripts = $env:npm_config_allow_scripts
   $env:npm_config_allow_git = "all"
+  $env:npm_config_allow_scripts = "accsw,koffi"
   try {
     & npm.cmd install -g $gitUrl
   } finally {
     if ($null -eq $prevAllowGit) { Remove-Item Env:npm_config_allow_git -ErrorAction SilentlyContinue }
     else { $env:npm_config_allow_git = $prevAllowGit }
+    if ($null -eq $prevAllowScripts) { Remove-Item Env:npm_config_allow_scripts -ErrorAction SilentlyContinue }
+    else { $env:npm_config_allow_scripts = $prevAllowScripts }
   }
   if ($LASTEXITCODE -ne 0) { throw "npm install -g $gitUrl failed." }
 }

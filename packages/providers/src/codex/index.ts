@@ -214,6 +214,27 @@ export class CodexAdapter implements ProviderAdapter {
     return { snapshot };
   }
 
+  async syncLivePayloadIfActive(
+    account: AccountRecord,
+    vaultPayloadSerialized: string,
+  ): Promise<string | null> {
+    const expectedKey = account.externalIds.recordKey;
+    if (!expectedKey) return null;
+    const liveRaw = await fsp.readFile(getCodexAuthPath(), 'utf8').catch(() => null);
+    if (!liveRaw || liveRaw === vaultPayloadSerialized) return null;
+    try {
+      const liveParsed = parseCodexAuthJson(liveRaw);
+      if (liveParsed.recordKey !== expectedKey) return null;
+      const vaultParsed = parseCodexAuthJson(vaultPayloadSerialized);
+      const liveExp = liveParsed.accessTokenExpiresAt ? Date.parse(liveParsed.accessTokenExpiresAt) : 0;
+      const vaultExp = vaultParsed.accessTokenExpiresAt ? Date.parse(vaultParsed.accessTokenExpiresAt) : 0;
+      if (vaultExp > 0 && liveExp > 0 && liveExp < vaultExp) return null;
+      return liveRaw;
+    } catch {
+      return null;
+    }
+  }
+
   async redeemResetCredit(
     payloadSerialized: string,
     creditId: string,

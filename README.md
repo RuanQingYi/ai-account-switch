@@ -62,13 +62,13 @@ npm install -g accsw
 For machines with GitHub access (via Git Credential Manager, `gh auth login && gh auth setup-git`, or SSH key):
 
 ```powershell
-# HTTPS (Windows / macOS / Linux; --allow-git=all required on npm 12+)
-npm install -g --allow-git=all git+https://github.com/RuanQingYi/ai-account-switch.git
+# HTTPS (Windows / macOS / Linux; --allow-git & --allow-scripts required on npm 12+)
+npm install -g --allow-git=all --allow-scripts=accsw,koffi git+https://github.com/RuanQingYi/ai-account-switch.git
 ```
 
 ```bash
 # SSH (macOS / Linux / Git Bash / PowerShell with SSH key)
-npm install -g --allow-git=all git+ssh://git@github.com/RuanQingYi/ai-account-switch.git
+npm install -g --allow-git=all --allow-scripts=accsw,koffi git+ssh://git@github.com/RuanQingYi/ai-account-switch.git
 ```
 
 Or install via the bootstrap scripts using authenticated `gh` CLI (auto-prefers prebuilt release `.tgz` when available, otherwise falls back to `npm install -g --allow-git=all git+...`):

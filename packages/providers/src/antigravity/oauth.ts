@@ -9,11 +9,21 @@ import { AccswError, type HttpTransport } from '@accsw/core';
 const execFileAsync = promisify(execFile);
 
 // SHA-256 fingerprints of public Antigravity OAuth client values (from fikrilal/agy-auth)
-const CLIENT_ID_HASH = 'bf00c418024ba6bf606ccdc37120976e41bc429dd1d46ecf16a729aa532626ea';
-const CLIENT_SECRET_HASH_V1 = '1d2f041093fd95aa8995a038c711d50a7960da09a505381c09a745d6ad0ecc60';
-const CLIENT_SECRET_HASH_V2 = '23d89fc5fbce73ed5b9e0cf0ca786bd0eb1bcdff8f65d03dc022d299ad2234b6';
-const GCP_CLIENT_ID_HASH = '69dee430c4e956f6b72b99a846566d6a86814999fc3b3b050697c0d65ea80c3';
-const GCP_CLIENT_SECRET_HASH = 'a2ddedc84850a9c48b7e01d61700848083bf0e10fb8d6c99c496803e8b48ced0';
+export const AGY_OAUTH_HASHES = {
+  clientId: 'bf00c418024ba6bf606ccdc37120976e41bc429dd1d46ecf16a729aa532626ea',
+  clientSecretV1: '1d2f041093fd95aa8995a038c711d50a7960da09a505381c09a745d6ad0ecc60',
+  clientSecretV2: '23d89fc5fbce73ed5b9e0cf0ca786bd0eb1bcdff8f65d03dc022d299ad2234b6',
+  gcpClientId: '69dee430c4e956f6b672b99a846566d6a86814999fc3b3b050697c0d65ea80c3',
+  gcpClientSecret: 'a2ddedc84850a9c48b7e01d61700848083bf0e10fb8d6c99c496803e8b48ced0',
+} as const;
+
+export interface AgyOAuthHashTable {
+  clientId: string;
+  clientSecretV1: string;
+  clientSecretV2: string;
+  gcpClientId: string;
+  gcpClientSecret: string;
+}
 
 export const AGY_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/auth';
 export const AGY_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
@@ -47,10 +57,18 @@ function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-export function discoverAgyOAuthClientsFromBuffer(buf: Buffer): DiscoveredOAuthClients {
+export function discoverAgyOAuthClientsFromBuffer(
+  buf: Buffer,
+  hashes: AgyOAuthHashTable = AGY_OAUTH_HASHES,
+): DiscoveredOAuthClients {
   const text = buf.toString('latin1');
   const idMatches = text.match(/[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com/g) ?? [];
-  const secretMatches = text.match(/GOCSPX-[A-Za-z0-9_-]+/g) ?? [];
+  // Compiled Go binaries pack string constants back-to-back in .rodata without NUL terminators,
+  // so a greedy `GOCSPX-[A-Za-z0-9_-]+` over-captures trailing bytes from the next string literal.
+  // Match exact Google 35-char secrets (`GOCSPX-` + 28 chars) as well as full runs.
+  const exactSecretMatches = text.match(/GOCSPX-[A-Za-z0-9_-]{28}/g) ?? [];
+  const greedySecretMatches = text.match(/GOCSPX-[A-Za-z0-9_-]+/g) ?? [];
+  const secretCandidates = new Set<string>([...exactSecretMatches, ...greedySecretMatches]);
 
   let consumerId: string | undefined;
   let consumerSecret: string | undefined;
@@ -59,15 +77,15 @@ export function discoverAgyOAuthClientsFromBuffer(buf: Buffer): DiscoveredOAuthC
 
   for (const id of new Set(idMatches)) {
     const h = sha256Hex(id);
-    if (h === CLIENT_ID_HASH) consumerId = id;
-    else if (h === GCP_CLIENT_ID_HASH) gcpId = id;
+    if (h === hashes.clientId) consumerId = id;
+    else if (h === hashes.gcpClientId) gcpId = id;
   }
 
-  for (const secret of new Set(secretMatches)) {
+  for (const secret of secretCandidates) {
     const h = sha256Hex(secret);
-    if (h === CLIENT_SECRET_HASH_V2 || h === CLIENT_SECRET_HASH_V1) {
+    if (h === hashes.clientSecretV2 || h === hashes.clientSecretV1) {
       consumerSecret = secret;
-    } else if (h === GCP_CLIENT_SECRET_HASH) {
+    } else if (h === hashes.gcpClientSecret) {
       gcpSecret = secret;
     }
   }

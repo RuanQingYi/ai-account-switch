@@ -49,7 +49,7 @@ if [ "$installed" -eq 0 ]; then
     GIT_URL="git+https://github.com/${REPO}.git#${REF}"
   fi
   echo "Installing accsw from ${GIT_URL}..."
-  npm_config_allow_git=all npm install -g "$GIT_URL"
+  npm_config_allow_git=all npm_config_allow_scripts=accsw,koffi npm install -g "$GIT_URL"
 fi
 
 echo "Installed AI Account Switch (accsw v$(accsw --version)). Run 'accsw doctor' to verify."

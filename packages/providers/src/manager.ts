@@ -236,12 +236,21 @@ export class AccountSwitchManager {
         });
         if (!lease.granted) return;
 
-        const payload = await this.vault.loadSecret(provider, acc.id);
+        let payload = await this.vault.loadSecret(provider, acc.id);
         if (!payload) {
           await this.usageStore.recordFailure(provider, acc.id, 'missing_vault_secret', {
             leaseId: lease.leaseId,
           });
           return;
+        }
+
+        const isActive = r.providers[provider].activeAccountId === acc.id;
+        if (isActive && adapter.syncLivePayloadIfActive) {
+          const synced = await adapter.syncLivePayloadIfActive(acc, payload).catch(() => null);
+          if (synced) {
+            payload = synced;
+            await this.vault.saveSecret(provider, acc.id, synced);
+          }
         }
 
         try {
@@ -252,6 +261,9 @@ export class AccountSwitchManager {
           });
           if (res.updatedPayloadSerialized) {
             await this.vault.saveSecret(provider, acc.id, res.updatedPayloadSerialized);
+            if (isActive && adapter.persistActivePayload) {
+              await adapter.persistActivePayload(acc, res.updatedPayloadSerialized).catch(() => {});
+            }
           }
           if (res.quarantined) {
             await this.registry.mutate((draft) => {
@@ -703,9 +715,25 @@ export class AccountSwitchManager {
 
     let creditId = opts.creditId?.trim();
     if (!creditId) {
-      const cached = await this.usageStore.getCached('codex', account.id);
-      creditId = cached?.resetCredits?.cards?.find((c) => c.status === 'available')?.id
-        ?? cached?.resetCredits?.cards?.[0]?.id;
+      let cached = await this.usageStore.getCached('codex', account.id);
+      const pickSoonest = (cards?: Array<{ id: string; status: string; expiresAt?: string }>) => {
+        if (!cards?.length) return undefined;
+        const available = cards.filter((c) => c.status === 'available');
+        const pool = available.length > 0 ? available : cards;
+        const sorted = [...pool].sort((a, b) => {
+          const ta = a.expiresAt ? Date.parse(a.expiresAt) : Number.POSITIVE_INFINITY;
+          const tb = b.expiresAt ? Date.parse(b.expiresAt) : Number.POSITIVE_INFINITY;
+          return (Number.isFinite(ta) ? ta : Number.POSITIVE_INFINITY) -
+            (Number.isFinite(tb) ? tb : Number.POSITIVE_INFINITY);
+        });
+        return sorted[0]?.id;
+      };
+      creditId = pickSoonest(cached?.resetCredits?.cards);
+      if (!creditId) {
+        await this.refreshProviderUsage('codex', reg, { force: true, offline: false });
+        cached = await this.usageStore.getCached('codex', account.id);
+        creditId = pickSoonest(cached?.resetCredits?.cards);
+      }
     }
     if (!creditId) {
       throw new AccswError(
