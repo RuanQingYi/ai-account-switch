@@ -23,15 +23,31 @@ import { startLocalServer } from '@accsw/server';
 import { Command } from 'commander';
 import { type ShellKind, generateCompletionScript } from './completions.js';
 import {
+  GLYPHS,
   emitJsonError,
   emitJsonSuccess,
+  renderAgyUsageReport,
+  renderAutoEvent,
   renderDoctorReport,
+  renderInfoBox,
   renderMigrateReport,
   renderProviderRows,
   renderStatusOverview,
   renderSwitchResult,
+  renderTable,
 } from './format.js';
 import { runLiveTui } from './tui/app.js';
+import {
+  PALETTE,
+  PROVIDER_THEME,
+  fg,
+  gradientText,
+  pill,
+  rainbowDivider,
+  rainbowText,
+  renderBanner,
+  withRainbowSpinner,
+} from './ui-theme.js';
 
 function requireProvider(raw: string): ProviderId {
   const pid = normalizeProviderId(raw);
@@ -80,7 +96,12 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
   program
     .name('accsw')
     .description('AI Account Switch — unified manager for Claude Code, Codex/Codext, and Antigravity')
-    .version('1.0.0');
+    .version('1.0.0')
+    .addHelpText(
+      'beforeAll',
+      () =>
+        `${rainbowText('✦ AI ACCOUNT SWITCH (accsw) ✦', 0, true)}  ${fg(PALETTE.muted, 'Claude Code · Codex / Codext · Antigravity')}\n${rainbowDivider(74, 0.1)}\n`,
+    );
 
   const wrapAction =
     <T extends unknown[]>(cmdName: string, fn: (...args: T) => Promise<void>) =>
@@ -93,16 +114,18 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
         if (isJson) {
           emitJsonError(cmdName, err);
         } else if (err instanceof AccswError) {
-          process.stderr.write(`error: ${err.message}\n`);
-          if (err.hint) process.stderr.write(`hint: ${err.hint}\n`);
+          process.stderr.write(`${pill('ERROR', PALETTE.err, [255, 255, 255])} ${fg(PALETTE.err, err.message, { bold: true })}\n`);
+          if (err.hint) process.stderr.write(`  ${fg(PALETTE.cyan, 'hint:')} ${fg(PALETTE.muted, err.hint)}\n`);
           if (err.candidates?.length) {
-            process.stderr.write('candidates:\n');
+            process.stderr.write(`  ${fg(PALETTE.gold, 'candidates:')}\n`);
             for (const c of err.candidates) {
-              process.stderr.write(`  - ${c.label} (${c.id})\n`);
+              process.stderr.write(`    ${fg(PALETTE.violet, GLYPHS.arrow)} ${fg(PALETTE.text, c.label)} ${fg(PALETTE.dim, `(${c.id})`)}\n`);
             }
           }
         } else {
-          process.stderr.write(`error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.stderr.write(
+            `${pill('ERROR', PALETTE.err, [255, 255, 255])} ${fg(PALETTE.err, err instanceof Error ? err.message : String(err), { bold: true })}\n`,
+          );
         }
         process.exitCode = err instanceof AccswError && err.code === 'usage' ? 2 : 1;
       }
@@ -116,11 +139,16 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
     .option('--json', 'Output machine-readable JSON')
     .action(
       wrapAction('status', async (opts: { offline?: boolean; refresh?: boolean; json?: boolean }) => {
-        const state = await manager.getState({
-          refresh: Boolean(opts.refresh),
-          forceRefresh: Boolean(opts.refresh),
-          offline: opts.offline,
-        });
+        const state = await withRainbowSpinner(
+          opts.refresh ? 'Refreshing live quotas across all providers...' : 'Loading account status...',
+          () =>
+            manager.getState({
+              refresh: Boolean(opts.refresh),
+              forceRefresh: Boolean(opts.refresh),
+              offline: opts.offline,
+            }),
+          { enabled: !opts.json },
+        );
         if (opts.json) emitJsonSuccess('status', state);
         else process.stdout.write(`${renderStatusOverview(state)}\n`);
       }),
@@ -159,22 +187,44 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
             return;
           }
           const offline = opts.offline || opts.skipApi;
-          const state = await manager.getState({
-            refresh: !offline,
-            forceRefresh: Boolean(opts.refresh) && !offline,
-            offline,
-            provider,
-          });
+          const state = await withRainbowSpinner(
+            offline
+              ? 'Loading cached accounts...'
+              : `Fetching ${provider ? provider : 'all provider'} quotas...`,
+            () =>
+              manager.getState({
+                refresh: !offline,
+                forceRefresh: Boolean(opts.refresh) && !offline,
+                offline,
+                provider,
+              }),
+            { enabled: !opts.json },
+          );
           if (opts.json) {
             emitJsonSuccess('list', provider ? state.providers[provider] : state);
             return;
           }
           const list = provider ? [provider] : ALL_PROVIDERS;
+          const modeLabel = offline ? pill('OFFLINE', PALETTE.warn, [24, 16, 4]) : pill('LIVE', PALETTE.ok, [8, 22, 16]);
+          const parts: string[] = [
+            renderBanner(
+              provider ? `${state.providers[provider].displayName.toUpperCase()} ACCOUNTS` : 'AI ACCOUNT SWITCH · ACCOUNTS',
+              `${opts.active ? 'active only · ' : ''}${opts.all ? 'detailed groups · ' : ''}${modeLabel}`,
+              0.08,
+            ),
+          ];
           for (const pid of list) {
             const pState = state.providers[pid];
             const rows = opts.active ? pState.accounts.filter((r) => r.active) : pState.accounts;
-            process.stdout.write(`\n=== ${pState.displayName} ===\n${renderProviderRows(rows)}\n`);
+            parts.push(
+              renderProviderRows(rows, {
+                provider: pid,
+                displayName: pState.displayName,
+                showAllGroups: Boolean(opts.all),
+              }),
+            );
           }
+          process.stdout.write(`${parts.join('\n\n')}\n`);
         },
       ),
     );
@@ -206,14 +256,19 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           },
         ) => {
           const provider = requireProvider(providerRaw);
-          const res = await manager.switchAccount(provider, query, {
-            strategy: opts.strategy,
-            target: opts.target,
-            relaunch: opts.relaunch,
-            closeDesktop: opts.closeDesktop,
-            restartDaemon: opts.restartDaemon,
-            force: opts.force,
-          });
+          const res = await withRainbowSpinner(
+            `Switching ${provider} account...`,
+            () =>
+              manager.switchAccount(provider, query, {
+                strategy: opts.strategy,
+                target: opts.target,
+                relaunch: opts.relaunch,
+                closeDesktop: opts.closeDesktop,
+                restartDaemon: opts.restartDaemon,
+                force: opts.force,
+              }),
+            { enabled: !opts.json },
+          );
           if (opts.json) emitJsonSuccess('switch', res);
           else process.stdout.write(`${renderSwitchResult(res)}\n`);
         },
@@ -246,15 +301,32 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           },
         ) => {
           const provider = requireProvider(providerRaw);
-          const acc = await manager.captureCurrentAccount(provider, {
-            alias: opts.alias,
-            emailOverride: opts.email,
-            gcpProject: opts.gcp ? opts.project : opts.project,
-            gcpRegion: opts.gcp ? opts.region : undefined,
-            target: opts.target,
-          });
+          const acc = await withRainbowSpinner(
+            `Capturing active ${provider} account...`,
+            () =>
+              manager.captureCurrentAccount(provider, {
+                alias: opts.alias,
+                emailOverride: opts.email,
+                gcpProject: opts.gcp ? opts.project : opts.project,
+                gcpRegion: opts.gcp ? opts.region : undefined,
+                target: opts.target,
+              }),
+            { enabled: !opts.json },
+          );
           if (opts.json) emitJsonSuccess('add', { account: acc });
-          else process.stdout.write(`Captured ${provider} account: ${acc.email} (${acc.id})\n`);
+          else {
+            const theme = PROVIDER_THEME[provider];
+            process.stdout.write(
+              `${renderInfoBox(
+                'ACCOUNT CAPTURED',
+                [
+                  `${pill('ADDED', PALETTE.ok, [8, 22, 16])} ${gradientText(provider.toUpperCase(), theme.accent, theme.secondary, true)} ${fg(PALETTE.muted, GLYPHS.arrow)} ${fg(PALETTE.text, acc.email, { bold: true })}`,
+                  `${fg(PALETTE.muted, 'ID:')} ${fg(PALETTE.cyan, acc.id)}  ${fg(PALETTE.dim, GLYPHS.sep)}  ${fg(PALETTE.muted, 'Plan:')} ${fg(PALETTE.gold, acc.plan ?? '-')}`,
+                ],
+                { provider },
+              )}\n`,
+            );
+          }
         },
       ),
     );
@@ -413,22 +485,33 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
         ) => {
           const list =
             providerArg && providerArg !== 'all' ? [requireProvider(providerArg)] : [...ALL_PROVIDERS];
-          const results = [];
-          for (const pid of list) {
-            const reg = await manager.registry.load();
-            if (manager.registry.listAccounts(reg, pid).length < 2 && list.length > 1) continue;
-            results.push(
-              await manager.rotateProvider(pid, {
-                strategy: opts.strategy,
-                force: opts.force,
-                target: opts.target,
-                relaunch: opts.relaunch,
-              }),
-            );
-          }
+          const results = await withRainbowSpinner(
+            `Rotating ${providerArg ?? 'all providers'}...`,
+            async () => {
+              const out = [];
+              for (const pid of list) {
+                const reg = await manager.registry.load();
+                if (manager.registry.listAccounts(reg, pid).length < 2 && list.length > 1) continue;
+                out.push(
+                  await manager.rotateProvider(pid, {
+                    strategy: opts.strategy,
+                    force: opts.force,
+                    target: opts.target,
+                    relaunch: opts.relaunch,
+                  }),
+                );
+              }
+              return out;
+            },
+            { enabled: !opts.json },
+          );
           if (opts.json) emitJsonSuccess('rotate', { results });
           else {
-            for (const r of results) process.stdout.write(`${renderSwitchResult(r)}\n`);
+            if (results.length === 0) {
+              process.stdout.write(`${renderInfoBox('ROTATE', [fg(PALETTE.muted, 'No provider has 2+ accounts to rotate.')])}\n`);
+            } else {
+              process.stdout.write(`${results.map((r) => renderSwitchResult(r)).join('\n\n')}\n`);
+            }
           }
         },
       ),
@@ -451,14 +534,16 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           const provider =
             providerArg && providerArg !== 'all' ? requireProvider(providerArg) : undefined;
           const runOnce = async () => {
-            const evs = await manager.runAutoSwitchTick({ provider, dryRun: opts.dryRun });
+            const evs = await withRainbowSpinner(
+              `Evaluating auto-switch${provider ? ` (${provider})` : ''}...`,
+              () => manager.runAutoSwitchTick({ provider, dryRun: opts.dryRun }),
+              { enabled: !opts.json },
+            );
             for (const ev of evs) {
               if (opts.json) {
                 process.stdout.write(`${JSON.stringify(ev)}\n`);
               } else {
-                process.stdout.write(
-                  `[${ev.ts}] ${ev.provider}: ${ev.event}${ev.reason ? ` (${ev.reason})` : ''}\n`,
-                );
+                process.stdout.write(`${renderAutoEvent(ev)}\n`);
               }
             }
             return evs;
@@ -543,12 +628,18 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           if (!providerRaw) {
             const reg = await manager.registry.load();
             if (reg.dirMappings.length === 0) {
-              process.stdout.write('No directory mappings configured.\n');
+              process.stdout.write(`${renderInfoBox('DIRECTORY MAPPINGS', [fg(PALETTE.muted, 'No directory mappings configured.')])}\n`);
               return;
             }
-            for (const m of reg.dirMappings) {
-              process.stdout.write(`${m.provider}  ${m.accountId}  ->  ${m.dir}\n`);
-            }
+            const table = renderTable(
+              ['PROVIDER', 'ACCOUNT ID', 'DIRECTORY'],
+              reg.dirMappings.map((m) => [
+                fg(PROVIDER_THEME[m.provider].accent, m.provider, { bold: true }),
+                fg(PALETTE.cyan, m.accountId),
+                fg(PALETTE.text, m.dir),
+              ]),
+            ).split('\n');
+            process.stdout.write(`${renderInfoBox('DIRECTORY MAPPINGS', table, { subtitle: `${reg.dirMappings.length} mapped` })}\n`);
             return;
           }
           if (!accountQuery) {
@@ -590,12 +681,19 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
     wrapAction('preset list', async () => {
       const reg = await manager.registry.load();
       if (reg.presets.length === 0) {
-        process.stdout.write('No presets configured.\n');
+        process.stdout.write(`${renderInfoBox('WORKSPACE PRESETS', [fg(PALETTE.muted, 'No presets configured. Run `accsw preset set <name> --claude ...`.')])}\n`);
         return;
       }
-      for (const p of reg.presets) {
-        process.stdout.write(`${p.name}: ${JSON.stringify(p.targets)}\n`);
-      }
+      const table = renderTable(
+        ['PRESET', 'CLAUDE', 'CODEX', 'ANTIGRAVITY'],
+        reg.presets.map((p) => [
+          fg(PALETTE.gold, p.name, { bold: true }),
+          fg(PROVIDER_THEME.claude.accent, p.targets.claude ?? '—'),
+          fg(PROVIDER_THEME.codex.accent, p.targets.codex ?? '—'),
+          fg(PROVIDER_THEME.antigravity.accent, p.targets.antigravity ?? '—'),
+        ]),
+      ).split('\n');
+      process.stdout.write(`${renderInfoBox('WORKSPACE PRESETS', table, { subtitle: `${reg.presets.length} presets` })}\n`);
     }),
   );
   presetCmd
@@ -674,9 +772,21 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
   aliasCmd.command('list').action(
     wrapAction('alias list', async () => {
       const reg = await manager.registry.load();
-      for (const acc of reg.accounts.filter((a) => a.alias)) {
-        process.stdout.write(`${acc.provider}  ${acc.alias}  ->  ${acc.email} (${acc.id})\n`);
+      const aliased = reg.accounts.filter((a) => a.alias);
+      if (aliased.length === 0) {
+        process.stdout.write(`${renderInfoBox('ACCOUNT ALIASES', [fg(PALETTE.muted, 'No aliases configured.')])}\n`);
+        return;
       }
+      const table = renderTable(
+        ['PROVIDER', 'ALIAS', 'EMAIL', 'ID'],
+        aliased.map((acc) => [
+          fg(PROVIDER_THEME[acc.provider].accent, acc.provider, { bold: true }),
+          fg(PALETTE.gold, acc.alias!, { bold: true }),
+          fg(PALETTE.text, acc.email),
+          fg(PALETTE.dim, acc.id),
+        ]),
+      ).split('\n');
+      process.stdout.write(`${renderInfoBox('ACCOUNT ALIASES', table, { subtitle: `${aliased.length} aliases` })}\n`);
     }),
   );
 
@@ -867,58 +977,75 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
             : [];
 
         if (accounts.length === 0) {
-          const live = await readLiveAgyCredential(manager.osSecurity);
-          const snap = await fetchAgyUsage('live', live.parsed, manager.http);
+          const snap = await withRainbowSpinner(
+            'Fetching live Antigravity quota...',
+            async () => {
+              const live = await readLiveAgyCredential(manager.osSecurity);
+              return fetchAgyUsage('live', live.parsed, manager.http);
+            },
+            { enabled: !opts.json },
+          );
           if (opts.json) emitJsonSuccess('agy usage', { accounts: [snap] });
-          else process.stdout.write(`${JSON.stringify(snap, null, 2)}\n`);
+          else {
+            process.stdout.write(
+              `${renderAgyUsageReport([{ accountId: 'live', email: 'live-session', active: true, usage: snap }])}\n`,
+            );
+          }
           return;
         }
 
         const activeId = reg.providers.antigravity.activeAccountId;
-        const results: Array<{
-          accountId: string;
-          email: string;
-          alias?: string;
-          active: boolean;
-          usage?: Awaited<ReturnType<typeof fetchAgyUsage>>;
-          error?: string;
-        }> = [];
-        for (const acc of accounts) {
-          const raw = await manager.vault.loadSecret('antigravity', acc.id);
-          if (!raw) {
-            if (!opts.all) {
-              throw new AccswError('credential_not_found', `Missing stored secret for ${acc.email}`);
+        const results = await withRainbowSpinner(
+          `Fetching Antigravity quotas for ${accounts.length} account(s)...`,
+          async () => {
+            const out: Array<{
+              accountId: string;
+              email: string;
+              alias?: string;
+              active: boolean;
+              usage?: Awaited<ReturnType<typeof fetchAgyUsage>>;
+              error?: string;
+            }> = [];
+            for (const acc of accounts) {
+              const raw = await manager.vault.loadSecret('antigravity', acc.id);
+              if (!raw) {
+                if (!opts.all) {
+                  throw new AccswError('credential_not_found', `Missing stored secret for ${acc.email}`);
+                }
+                out.push({
+                  accountId: acc.id,
+                  email: acc.email,
+                  alias: acc.alias,
+                  active: acc.id === activeId,
+                  error: 'missing_secret',
+                });
+                continue;
+              }
+              try {
+                const parsed = parseAgyCredential(raw);
+                const snap = await fetchAgyUsage(acc.id, parsed, manager.http);
+                out.push({
+                  accountId: acc.id,
+                  email: acc.email,
+                  alias: acc.alias,
+                  active: acc.id === activeId,
+                  usage: snap,
+                });
+              } catch (err) {
+                if (!opts.all) throw err;
+                out.push({
+                  accountId: acc.id,
+                  email: acc.email,
+                  alias: acc.alias,
+                  active: acc.id === activeId,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
             }
-            results.push({
-              accountId: acc.id,
-              email: acc.email,
-              alias: acc.alias,
-              active: acc.id === activeId,
-              error: 'missing_secret',
-            });
-            continue;
-          }
-          try {
-            const parsed = parseAgyCredential(raw);
-            const snap = await fetchAgyUsage(acc.id, parsed, manager.http);
-            results.push({
-              accountId: acc.id,
-              email: acc.email,
-              alias: acc.alias,
-              active: acc.id === activeId,
-              usage: snap,
-            });
-          } catch (err) {
-            if (!opts.all) throw err;
-            results.push({
-              accountId: acc.id,
-              email: acc.email,
-              alias: acc.alias,
-              active: acc.id === activeId,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
+            return out;
+          },
+          { enabled: !opts.json },
+        );
         const failedCount = results.filter((r) => r.error).length;
         if (opts.json) {
           emitJsonSuccess('agy usage', {
@@ -934,22 +1061,11 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           });
         } else {
           if (failedCount > 0) {
-            process.stderr.write(`warning: quota lookup failed for ${failedCount} account(s)\n`);
+            process.stderr.write(
+              `${fg(PALETTE.warn, `${GLYPHS.warn} warning:`)} quota lookup failed for ${failedCount} account(s)\n`,
+            );
           }
-          for (const item of results) {
-            const label = item.alias ? `${item.alias} (${item.email})` : item.email;
-            const mark = item.active ? '●' : ' ';
-            if (item.error || !item.usage) {
-              process.stdout.write(`\n${mark} ${label}: (usage unavailable: ${item.error ?? 'unknown'})\n`);
-              continue;
-            }
-            process.stdout.write(`\n${mark} ${label} (${item.usage.plan ?? '-'})\n`);
-            for (const g of item.usage.groups ?? []) {
-              process.stdout.write(
-                `  ${g.name}: 5h=${g.fiveHour ? `${g.fiveHour.remainingPct}%` : '-'} | weekly=${g.weekly ? `${g.weekly.remainingPct}%` : '-'}\n`,
-              );
-            }
-          }
+          process.stdout.write(`${renderAgyUsageReport(results)}\n`);
         }
       }),
     );
@@ -1027,7 +1143,11 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
         if (!['cswap', 'codex-auth', 'agy-auth', 'all'].includes(src)) {
           throw new AccswError('usage', `Invalid --from source "${src}"`);
         }
-        const report = await manager.migrateFromLegacy(src, Boolean(opts.dryRun));
+        const report = await withRainbowSpinner(
+          opts.dryRun ? `Scanning legacy stores (${src})...` : `Migrating accounts from ${src}...`,
+          () => manager.migrateFromLegacy(src, Boolean(opts.dryRun)),
+          { enabled: !opts.json },
+        );
         if (opts.json) emitJsonSuccess('migrate', report);
         else process.stdout.write(`${renderMigrateReport(report)}\n`);
       }),
@@ -1048,7 +1168,25 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           if (!action || action === 'list') {
             const reg = await manager.registry.load();
             if (opts?.json) emitJsonSuccess('config', reg.settings);
-            else process.stdout.write(`${JSON.stringify(reg.settings, null, 2)}\n`);
+            else {
+              const entries: string[][] = [];
+              const flatten = (obj: Record<string, unknown>, prefix = '') => {
+                for (const [k, v] of Object.entries(obj)) {
+                  const fullKey = prefix ? `${prefix}.${k}` : k;
+                  if (v && typeof v === 'object' && !Array.isArray(v)) {
+                    flatten(v as Record<string, unknown>, fullKey);
+                  } else {
+                    entries.push([
+                      fg(PALETTE.cyan, fullKey, { bold: true }),
+                      fg(typeof v === 'boolean' ? (v ? PALETTE.ok : PALETTE.warn) : PALETTE.text, JSON.stringify(v)),
+                    ]);
+                  }
+                }
+              };
+              flatten(reg.settings as unknown as Record<string, unknown>);
+              const table = renderTable(['SETTING', 'VALUE'], entries).split('\n');
+              process.stdout.write(`${renderInfoBox('ACCSW CONFIGURATION', table, { subtitle: manager.registry.filePath })}\n`);
+            }
             return;
           }
           if (action === 'get' && key) {
@@ -1105,7 +1243,14 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           }
         }
         if (opts.json) emitJsonSuccess('clean', { dryRun: Boolean(opts.dryRun), removed });
-        else process.stdout.write(`${opts.dryRun ? '[DRY-RUN] ' : ''}Cleaned ${removed.length} orphan file(s).\n`);
+        else {
+          const modeTag = opts.dryRun ? pill('DRY-RUN', PALETTE.warn, [24, 16, 4]) : pill('CLEANED', PALETTE.ok, [8, 22, 16]);
+          const lines = [
+            `${modeTag} ${fg(PALETTE.text, `${removed.length} orphan vault file(s).`, { bold: true })}`,
+            ...removed.map((f) => `  ${fg(PALETTE.muted, `${GLYPHS.branch} ${f}`)}`),
+          ];
+          process.stdout.write(`${renderInfoBox('VAULT CLEANUP', lines)}\n`);
+        }
       }),
     );
 
@@ -1115,7 +1260,11 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
     .option('--json', 'Output machine-readable JSON')
     .action(
       wrapAction('doctor', async (opts: { json?: boolean }) => {
-        const report = await manager.doctor();
+        const report = await withRainbowSpinner(
+          'Running system diagnostics...',
+          () => manager.doctor(),
+          { enabled: !opts.json },
+        );
         if (opts.json) emitJsonSuccess('doctor', report);
         else process.stdout.write(`${renderDoctorReport(report)}\n`);
       }),
@@ -1160,8 +1309,13 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           started = await startLocalServer({ manager, port: 0 });
         }
 
-        process.stdout.write(`AI Account Switch UI listening on ${started.authenticatedUrl}\n`);
-        process.stdout.write(`Press Ctrl+C to stop.\n`);
+        process.stdout.write(
+          `${renderInfoBox('MISSION CONTROL WEB UI', [
+            `${pill('ONLINE', PALETTE.ok, [8, 22, 16])} ${fg(PALETTE.text, 'AI Account Switch UI listening on', { bold: true })}`,
+            `  ${fg(PALETTE.cyan, started.authenticatedUrl, { bold: true })}`,
+            `  ${fg(PALETTE.muted, 'Press Ctrl+C to stop.')}`,
+          ])}\n`,
+        );
         if (opts.open !== false) {
           openBrowserUrl(started.authenticatedUrl, Boolean(opts.app));
         }

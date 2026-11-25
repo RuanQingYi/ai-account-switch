@@ -323,9 +323,11 @@ export class ClaudeAdapter implements ProviderAdapter {
       headerProbe: opts.claudeHeaderProbe,
       fableProbe: opts.claudeFableProbe,
     });
-    const needsProfilePlan =
-      !account.plan || /^[a-z]+$/.test(account.plan);
     const activeOauth = extractClaudeOAuthData(payload.credentialsRaw);
+    const needsProfilePlan =
+      !account.plan ||
+      /^[a-z]+$/.test(account.plan) ||
+      (account.plan === 'Max 5x' && Boolean(account.externalIds.organizationUuid));
     if (needsProfilePlan && activeOauth?.accessToken && !isClaudeSetupToken(activeOauth)) {
       const profile = await fetchClaudeProfile(activeOauth.accessToken, this.http);
       if (profile?.planLabel) {

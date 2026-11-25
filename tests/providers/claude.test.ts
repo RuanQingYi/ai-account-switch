@@ -6,6 +6,7 @@ import { type HttpTransport, MemoryOsSecurityBackend, getAccswHome } from '../..
 import {
   AccountSwitchManager,
   getClaudeOAuthKeychainService,
+  mapClaudePlanLabel,
   mergeSharedCredentialFields,
   prepareClaudeSessionDir,
   refreshClaudeWithGate,
@@ -277,5 +278,13 @@ describe('ClaudeAdapter & Claude mechanics', () => {
     expect(liveAfter.claudeAiOauth.accessToken).toBe('at-rotated');
     expect(liveAfter.claudeAiOauth.refreshToken).toBe('rt-rotated');
     expect(liveAfter.mcpOAuth).toEqual({ keepServer: { token: 'shared-mcp-secret' } });
+  });
+
+  it('classifies Claude Team and Enterprise orgs ahead of default_claude_max_5x rate_limit_tier', () => {
+    expect(mapClaudePlanLabel('default_claude_max_5x', 'claude_team', 'active')).toBe('Team');
+    expect(mapClaudePlanLabel('default_claude_max_5x', 'claude_enterprise', 'active')).toBe('Enterprise');
+    expect(mapClaudePlanLabel('default_claude_max_5x', undefined, 'active')).toBe('Max 5x');
+    expect(mapClaudePlanLabel('default_claude_max_20x', undefined, 'active')).toBe('Ultra');
+    expect(mapClaudePlanLabel('default_claude_max_5x', 'claude_team', 'canceled')).toBe('Free');
   });
 });
