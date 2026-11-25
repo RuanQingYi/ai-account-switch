@@ -42,11 +42,17 @@ Thay vì phải cài đặt và nhớ riêng 3 công cụ khác nhau (`cswap`, `
 
 ## Cài đặt bằng một dòng lệnh
 
-> **Yêu cầu trên máy đích:** Node.js `>= 22.0.0` (kèm `npm`) và `git`.
+> **Yêu cầu trên máy đích:** Node.js `>= 22.0.0` (kèm `npm`).
 
-### Khi repository đang để chế độ Private
+### Nhanh nhất (qua npm)
 
-Chạy đúng một dòng trên máy đã đăng nhập GitHub (qua Git Credential Manager, `gh auth login`, hoặc SSH key):
+```bash
+npm install -g accsw
+```
+
+### Cài trực tiếp từ GitHub (khi repo đang để Private)
+
+Chạy trên máy đã đăng nhập GitHub (qua Git Credential Manager, `gh auth login && gh auth setup-git`, hoặc SSH key):
 
 ```powershell
 # HTTPS (Windows / macOS / Linux; thêm --allow-git=all trên npm 12+)
@@ -58,7 +64,7 @@ npm install -g --allow-git=all git+https://github.com/RuanQingYi/ai-account-swit
 npm install -g --allow-git=all git+ssh://git@github.com/RuanQingYi/ai-account-switch.git
 ```
 
-Hoặc dùng script cài đặt tự động qua `gh` (ưu tiên tải release `.tgz` build sẵn nếu có, ngược lại tự fallback sang `git+https`):
+Hoặc dùng script cài đặt tự động qua `gh` (ưu tiên tải release `.tgz` build sẵn nếu có, ngược lại tự fallback sang `--allow-git=all git+https`):
 
 ```powershell
 # Windows (PowerShell)
@@ -70,12 +76,7 @@ gh api repos/RuanQingYi/ai-account-switch/contents/scripts/install.ps1 --jq '.co
 gh api repos/RuanQingYi/ai-account-switch/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
-### Khi chuyển repo sang Public / publish lên npm
-
-```bash
-# Cài trực tiếp từ npm registry
-npm install -g ai-account-switch
-```
+### Bootstrap trực tiếp (khi chuyển repo sang Public)
 
 ```powershell
 # Windows one-liner

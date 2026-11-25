@@ -1,5 +1,5 @@
 {
-  "name": "ai-account-switch",
+  "name": "accsw",
   "version": "1.0.0",
   "description": "Unified CLI, interactive TUI, and localhost Web UI to manage and switch accounts across Claude Code, Codex/Codext, and Google Antigravity.",
   "license": "MIT",
@@ -26,8 +26,10 @@
     "accsw": "./packages/cli/dist/bin.js"
   },
   "files": [
-    "packages/cli/dist/**",
+    "packages/cli/dist/**/*.js",
     "packages/web/dist/**",
+    "!packages/cli/dist/**/*.map",
+    "!packages/web/dist/**/*.map",
     "scripts/prepare.mjs",
     "README.md",
     "README.vi.md",
