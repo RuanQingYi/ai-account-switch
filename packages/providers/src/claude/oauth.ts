@@ -1,0 +1,416 @@
+import {
+  AccswError,
+  type HttpTransport,
+  type ScopedModelWindow,
+  type UsageSnapshot,
+} from '@accsw/core';
+import {
+  type ClaudeOAuthPayload,
+  extractClaudeOAuthData,
+  isClaudeSetupToken,
+  looksLikeClaudeApiKey,
+} from './credentials.js';
+
+export const CLAUDE_OAUTH_TOKEN_URL = 'https://platform.claude.com/v1/oauth/token';
+export const CLAUDE_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+export const CLAUDE_OAUTH_BETA_HEADER = 'oauth-2025-04-20';
+export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
+export const CLAUDE_PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
+export const CLAUDE_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
+
+const EXPIRY_BUFFER_MS = 5 * 60 * 1000;
+const refreshGates = new Map<string, Promise<RefreshOutcome>>();
+
+export interface ClaudeProfileInfo {
+  uuid: string;
+  email?: string;
+  organizationUuid?: string;
+  planLabel?: string;
+  tier?: string;
+  subscriptionStatus?: string;
+}
+
+export interface RefreshOutcome {
+  credentialsRaw?: string;
+  error?: 'invalid_grant' | 'invalid_client' | 'no_refresh_token' | 'transient';
+  account?: { uuid: string; email?: string; organizationUuid?: string };
+}
+
+export function isClaudeAccessTokenExpired(oauth: ClaudeOAuthPayload, nowMs = Date.now()): boolean {
+  if (typeof oauth.expiresAt !== 'number' || !Number.isFinite(oauth.expiresAt)) return false;
+  return nowMs + EXPIRY_BUFFER_MS >= oauth.expiresAt;
+}
+
+/**
+ * Serialized single-use refresh-token consume gate per account ID.
+ * Never drops a rotated successor token once received.
+ */
+export async function refreshClaudeWithGate(
+  accountId: string,
+  readFreshest: () => Promise<string | null>,
+  persistRotated: (newRaw: string) => Promise<void>,
+  http: HttpTransport,
+): Promise<RefreshOutcome> {
+  const inflight = refreshGates.get(accountId);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<RefreshOutcome> => {
+    const raw = await readFreshest();
+    if (!raw) return { error: 'no_refresh_token' };
+    const outcome = await tryRefreshClaudeToken(raw, http);
+    if (outcome.credentialsRaw) {
+      await persistRotated(outcome.credentialsRaw);
+    }
+    return outcome;
+  })();
+
+  refreshGates.set(accountId, task);
+  try {
+    return await task;
+  } finally {
+    refreshGates.delete(accountId);
+  }
+}
+
+export async function tryRefreshClaudeToken(
+  credentialsRaw: string,
+  http: HttpTransport,
+): Promise<RefreshOutcome> {
+  let root: Record<string, unknown>;
+  try {
+    root = JSON.parse(credentialsRaw) as Record<string, unknown>;
+  } catch {
+    return { error: 'transient' };
+  }
+  const oauth = root?.claudeAiOauth as ClaudeOAuthPayload | undefined;
+  if (!oauth || typeof oauth !== 'object' || !oauth.refreshToken) {
+    return { error: 'no_refresh_token' };
+  }
+
+  try {
+    const resp = await http.request(CLAUDE_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'accsw/1.0',
+      },
+      body: JSON.stringify({
+        grant_type: 'refresh_token',
+        refresh_token: oauth.refreshToken,
+        client_id: CLAUDE_OAUTH_CLIENT_ID,
+      }),
+      timeoutMs: 10_000,
+    });
+
+    if (resp.status >= 200 && resp.status < 300) {
+      const data = JSON.parse(resp.body) as {
+        access_token?: string;
+        expires_in?: number;
+        refresh_token?: string;
+        scope?: string;
+        account?: { uuid?: string; email_address?: string };
+        organization?: { uuid?: string };
+      };
+      if (!data.access_token) return { error: 'transient' };
+      const nowMs = Date.now();
+      const updatedOauth: ClaudeOAuthPayload = {
+        ...oauth,
+        accessToken: data.access_token,
+        expiresAt: nowMs + (data.expires_in ?? 3600) * 1000,
+      };
+      if (data.refresh_token) updatedOauth.refreshToken = data.refresh_token;
+      if (data.scope) updatedOauth.scopes = data.scope.split(/\s+/).filter(Boolean);
+
+      const nextRoot = { ...root, claudeAiOauth: updatedOauth };
+      const account =
+        data.account?.uuid
+          ? {
+              uuid: data.account.uuid,
+              email: data.account.email_address,
+              organizationUuid: data.organization?.uuid,
+            }
+          : undefined;
+
+      return {
+        credentialsRaw: JSON.stringify(nextRoot),
+        account,
+      };
+    }
+
+    if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+      try {
+        const errBody = JSON.parse(resp.body) as { error?: string };
+        if (errBody.error === 'invalid_grant') return { error: 'invalid_grant' };
+        if (errBody.error === 'invalid_client') return { error: 'invalid_client' };
+      } catch {
+        // non-JSON error body stays transient
+      }
+    }
+    return { error: 'transient' };
+  } catch {
+    return { error: 'transient' };
+  }
+}
+
+export async function fetchClaudeProfile(
+  accessToken: string,
+  http: HttpTransport,
+): Promise<ClaudeProfileInfo | null> {
+  try {
+    const resp = await http.request(CLAUDE_PROFILE_URL, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': 'accsw/1.0',
+      },
+      timeoutMs: 5_000,
+    });
+    if (resp.status < 200 || resp.status >= 300) return null;
+    const data = JSON.parse(resp.body) as {
+      account?: { uuid?: string; email?: string; subscription_status?: string };
+      organization?: {
+        uuid?: string;
+        organization_type?: string;
+        rate_limit_tier?: string;
+        billing_type?: string;
+      };
+    };
+    const uuid = data.account?.uuid?.trim();
+    if (!uuid) return null;
+
+    const planLabel = mapClaudePlanLabel(
+      data.organization?.rate_limit_tier,
+      data.organization?.organization_type,
+      data.account?.subscription_status,
+    );
+
+    return {
+      uuid,
+      email: data.account?.email,
+      organizationUuid: data.organization?.uuid,
+      planLabel,
+      tier: data.organization?.rate_limit_tier,
+      subscriptionStatus: data.account?.subscription_status,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function mapClaudePlanLabel(
+  tier?: string,
+  orgType?: string,
+  subscriptionStatus?: string,
+): string | undefined {
+  if (subscriptionStatus === 'canceled') return 'Free';
+  const t = (tier ?? '').toLowerCase();
+  if (t.includes('max_20x') || t.includes('ultra')) return 'Ultra';
+  if (t.includes('max_5x') || t.includes('max')) return 'Max 5x';
+  if (t.includes('pro')) return 'Pro';
+  if (orgType === 'claude_team' || t.includes('team')) return 'Team';
+  if (orgType === 'claude_enterprise' || t.includes('enterprise')) return 'Enterprise';
+  if (t.includes('free')) return 'Free';
+  return undefined;
+}
+
+export async function fetchClaudeUsage(
+  accountId: string,
+  credentialsRaw: string,
+  http: HttpTransport,
+  opts?: { headerProbe?: boolean; fableProbe?: boolean },
+): Promise<UsageSnapshot> {
+  const nowIso = new Date().toISOString();
+  if (looksLikeClaudeApiKey(credentialsRaw)) {
+    return {
+      provider: 'claude',
+      accountId,
+      plan: 'API Key',
+      fetchedAt: nowIso,
+      source: 'local',
+    };
+  }
+
+  const oauth = extractClaudeOAuthData(credentialsRaw);
+  if (!oauth?.accessToken) {
+    throw new AccswError('credential_not_found', 'Claude credential missing access token');
+  }
+
+  if (isClaudeSetupToken(oauth)) {
+    if (!opts?.headerProbe) {
+      return {
+        provider: 'claude',
+        accountId,
+        plan: 'Setup Token',
+        fetchedAt: nowIso,
+        error: 'setup_token_probe_disabled',
+        source: 'local',
+      };
+    }
+    return fetchClaudeUsageViaHeaderProbe(accountId, oauth.accessToken, http, Boolean(opts.fableProbe));
+  }
+
+  const resp = await http.request(CLAUDE_USAGE_URL, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${oauth.accessToken}`,
+      'anthropic-beta': CLAUDE_OAUTH_BETA_HEADER,
+      'User-Agent': 'accsw/1.0',
+    },
+    timeoutMs: 6_000,
+  });
+
+  if (resp.status < 200 || resp.status >= 300) {
+    const retryAfter = resp.headers['retry-after'] ? Number(resp.headers['retry-after']) : undefined;
+    throw Object.assign(new Error(`http-${resp.status}`), {
+      code: `http-${resp.status}`,
+      retryAfterSeconds: Number.isFinite(retryAfter) ? retryAfter : undefined,
+    });
+  }
+
+  const body = JSON.parse(resp.body) as {
+    five_hour?: { utilization?: number | null; resets_at?: string } | null;
+    seven_day?: { utilization?: number | null; resets_at?: string } | null;
+    limits?: Array<{
+      kind?: string;
+      scope?: { model?: { display_name?: string } };
+      percent?: number;
+      resets_at?: string;
+    }>;
+  };
+
+  const fiveHour =
+    body.five_hour && typeof body.five_hour.utilization === 'number'
+      ? {
+          usedPct: clampPct(body.five_hour.utilization),
+          remainingPct: clampPct(100 - body.five_hour.utilization),
+          resetsAt: body.five_hour.resets_at,
+        }
+      : undefined;
+
+  const weekly =
+    body.seven_day && typeof body.seven_day.utilization === 'number'
+      ? {
+          usedPct: clampPct(body.seven_day.utilization),
+          remainingPct: clampPct(100 - body.seven_day.utilization),
+          resetsAt: body.seven_day.resets_at,
+        }
+      : undefined;
+
+  const scopedModels: ScopedModelWindow[] = [];
+  for (const lim of body.limits ?? []) {
+    const name = lim.scope?.model?.display_name;
+    if (name && typeof lim.percent === 'number') {
+      scopedModels.push({
+        name,
+        usedPct: clampPct(lim.percent),
+        remainingPct: clampPct(100 - lim.percent),
+        resetsAt: lim.resets_at,
+      });
+    }
+  }
+
+  return {
+    provider: 'claude',
+    accountId,
+    fiveHour,
+    weekly,
+    scopedModels: scopedModels.length > 0 ? scopedModels : undefined,
+    fetchedAt: nowIso,
+    source: 'api',
+  };
+}
+
+async function fetchClaudeUsageViaHeaderProbe(
+  accountId: string,
+  accessToken: string,
+  http: HttpTransport,
+  fableProbe: boolean,
+): Promise<UsageSnapshot> {
+  const probeModel = async (model: string) =>
+    http.request(CLAUDE_MESSAGES_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'anthropic-beta': CLAUDE_OAUTH_BETA_HEADER,
+        'anthropic-version': '2023-06-01',
+        'Content-Type': 'application/json',
+        'User-Agent': 'accsw/1.0',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 1,
+        system: "You are Claude Code, Anthropic's official CLI for Claude.",
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+      timeoutMs: 10_000,
+    });
+
+  const mainResp = await probeModel('claude-haiku-5-5');
+  if (mainResp.status !== 200 && mainResp.status !== 429) {
+    throw Object.assign(new Error(`http-${mainResp.status}`), { code: `http-${mainResp.status}` });
+  }
+
+  const h = mainResp.headers;
+  const parseUnified = (prefix: string) => {
+    const utilStr = h[`anthropic-ratelimit-unified-${prefix}-utilization`];
+    if (utilStr === undefined) return undefined;
+    const frac = Number(utilStr);
+    if (!Number.isFinite(frac) || frac < 0) return undefined;
+    const usedPct = clampPct(frac * 100);
+    const resetSec = Number(h[`anthropic-ratelimit-unified-${prefix}-reset`]);
+    const resetsAt =
+      Number.isFinite(resetSec) && resetSec > 0
+        ? new Date(resetSec * 1000).toISOString()
+        : undefined;
+    return { usedPct, remainingPct: clampPct(100 - usedPct), resetsAt };
+  };
+
+  const fiveHour = parseUnified('5h');
+  const weekly = parseUnified('7d');
+  const rejected =
+    h['anthropic-ratelimit-unified-status'] === 'rejected'
+      ? {
+          retryAfterSeconds: Number.isFinite(Number(h['retry-after']))
+            ? Number(h['retry-after'])
+            : undefined,
+          resetsAt: Number.isFinite(Number(h['anthropic-ratelimit-unified-reset']))
+            ? new Date(Number(h['anthropic-ratelimit-unified-reset']) * 1000).toISOString()
+            : undefined,
+        }
+      : undefined;
+
+  const scopedModels: ScopedModelWindow[] = [];
+  if (fableProbe && !rejected) {
+    const fableResp = await probeModel('claude-fable-5-1').catch(() => null);
+    if (fableResp && (fableResp.status === 200 || fableResp.status === 429)) {
+      const u = Number(fableResp.headers['anthropic-ratelimit-unified-7d_oi-utilization']);
+      if (Number.isFinite(u) && u >= 0) {
+        const usedPct = clampPct(u * 100);
+        const r = Number(fableResp.headers['anthropic-ratelimit-unified-7d_oi-reset']);
+        scopedModels.push({
+          name: 'Fable',
+          usedPct,
+          remainingPct: clampPct(100 - usedPct),
+          resetsAt: Number.isFinite(r) && r > 0 ? new Date(r * 1000).toISOString() : undefined,
+        });
+      }
+    }
+  }
+
+  return {
+    provider: 'claude',
+    accountId,
+    plan: 'Setup Token',
+    fiveHour,
+    weekly,
+    scopedModels: scopedModels.length > 0 ? scopedModels : undefined,
+    rejected,
+    fetchedAt: new Date().toISOString(),
+    source: 'headers',
+  };
+}
+
+function clampPct(val: number): number {
+  return Math.max(0, Math.min(100, Math.round(val * 100) / 100));
+}

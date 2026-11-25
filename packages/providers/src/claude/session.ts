@@ -1,0 +1,126 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import {
+  type AccountRecord,
+  atomicWriteFile,
+  ensurePrivateDir,
+  getSessionsDir,
+} from '@accsw/core';
+import {
+  type ClaudeSlotPayload,
+  looksLikeClaudeApiKey,
+  mergeSharedCredentialFields,
+  readLiveClaudeCredentials,
+} from './credentials.js';
+import { getDefaultClaudeConfigHome, getDefaultClaudeGlobalConfigPath } from './paths.js';
+
+export interface ClaudeSessionOptions {
+  home: string;
+  account: AccountRecord;
+  payload: ClaudeSlotPayload;
+  args: string[];
+  shareHistory: boolean;
+  osSecurity: import('@accsw/core').OsSecurityBackend;
+  isDefaultActive: boolean;
+  executable?: string;
+}
+
+export async function prepareClaudeSessionDir(opts: {
+  home: string;
+  account: AccountRecord;
+  payload: ClaudeSlotPayload;
+  shareHistory: boolean;
+  liveCredentialsRaw: string | null;
+}): Promise<string> {
+  const safeId = opts.account.id.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const sessionDir = path.join(getSessionsDir(opts.home), 'claude', safeId);
+  await ensurePrivateDir(sessionDir);
+
+  const mergedCreds = mergeSharedCredentialFields(
+    opts.payload.credentialsRaw,
+    opts.liveCredentialsRaw,
+  );
+  if (!looksLikeClaudeApiKey(mergedCreds)) {
+    await atomicWriteFile(path.join(sessionDir, '.credentials.json'), `${mergedCreds}\n`, 0o600);
+  }
+
+  // Seed session .claude.json with oauthAccount + mirrored MCP servers from default profile
+  const defaultGlobalRaw = await fsp
+    .readFile(getDefaultClaudeGlobalConfigPath(), 'utf8')
+    .catch(() => null);
+  let defaultGlobal: Record<string, unknown> = {};
+  if (defaultGlobalRaw) {
+    try {
+      defaultGlobal = JSON.parse(defaultGlobalRaw) as Record<string, unknown>;
+    } catch {
+      defaultGlobal = {};
+    }
+  }
+
+  const sessionGlobalPath = path.join(sessionDir, '.claude.json');
+  const existingSessionRaw = await fsp.readFile(sessionGlobalPath, 'utf8').catch(() => null);
+  let sessionGlobal: Record<string, unknown> = {};
+  if (existingSessionRaw) {
+    try {
+      sessionGlobal = JSON.parse(existingSessionRaw) as Record<string, unknown>;
+    } catch {
+      sessionGlobal = {};
+    }
+  }
+
+  if (opts.payload.oauthAccount) {
+    sessionGlobal.oauthAccount = opts.payload.oauthAccount;
+  }
+  if (opts.payload.primaryApiKey) {
+    sessionGlobal.primaryApiKey = opts.payload.primaryApiKey;
+  }
+  if (defaultGlobal.mcpServers) {
+    sessionGlobal.mcpServers = defaultGlobal.mcpServers;
+  }
+
+  await atomicWriteFile(sessionGlobalPath, `${JSON.stringify(sessionGlobal, null, 2)}\n`, 0o600);
+
+  // Share conversations via directory junction (Windows) or symlink (POSIX)
+  if (opts.shareHistory) {
+    const defaultProjects = path.join(getDefaultClaudeConfigHome(), 'projects');
+    const sessionProjects = path.join(sessionDir, 'projects');
+    if (fs.existsSync(defaultProjects) && !fs.existsSync(sessionProjects)) {
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fsp.symlink(defaultProjects, sessionProjects, linkType).catch(() => {});
+    }
+  }
+
+  return sessionDir;
+}
+
+export async function launchClaudeSession(opts: ClaudeSessionOptions): Promise<number> {
+  const bin = opts.executable ?? 'claude';
+  if (opts.isDefaultActive) {
+    return await spawnPassThrough(bin, opts.args, process.env);
+  }
+
+  const live = await readLiveClaudeCredentials(opts.osSecurity);
+  const sessionDir = await prepareClaudeSessionDir({
+    home: opts.home,
+    account: opts.account,
+    payload: opts.payload,
+    shareHistory: opts.shareHistory,
+    liveCredentialsRaw: live.raw,
+  });
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    CLAUDE_CONFIG_DIR: sessionDir,
+  };
+  return await spawnPassThrough(bin, opts.args, env);
+}
+
+function spawnPassThrough(bin: string, args: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { stdio: 'inherit', env });
+    child.on('error', reject);
+    child.on('close', (code) => resolve(code ?? 0));
+  });
+}
