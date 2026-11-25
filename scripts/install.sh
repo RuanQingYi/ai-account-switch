@@ -27,8 +27,8 @@ if [ "$METHOD" = "release" ] || [ "$METHOD" = "auto" ]; then
   if command -v gh >/dev/null 2>&1; then
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
-    if gh release download --repo "$REPO" --pattern "ai-account-switch-*.tgz" --dir "$TMP_DIR" >/dev/null 2>&1; then
-      TGZ="$(find "$TMP_DIR" -maxdepth 1 -name 'ai-account-switch-*.tgz' | head -n 1)"
+    if gh release download --repo "$REPO" --pattern "accsw-*.tgz" --dir "$TMP_DIR" >/dev/null 2>&1; then
+      TGZ="$(find "$TMP_DIR" -maxdepth 1 -name 'accsw-*.tgz' | head -n 1)"
       if [ -n "$TGZ" ]; then
         echo "Installing accsw from GitHub Release tarball ($TGZ)..."
         npm install -g "$TGZ"

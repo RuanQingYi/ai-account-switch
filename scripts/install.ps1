@@ -30,9 +30,9 @@ if ($Method -eq "release" -or $Method -eq "auto") {
     $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("accsw-rel-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
     try {
-      & gh release download --repo $Repo --pattern "ai-account-switch-*.tgz" --dir $tmpDir 2>$null | Out-Null
+      & gh release download --repo $Repo --pattern "accsw-*.tgz" --dir $tmpDir 2>$null | Out-Null
       if ($LASTEXITCODE -eq 0) {
-        $tgz = Get-ChildItem -Path $tmpDir -Filter "ai-account-switch-*.tgz" | Select-Object -First 1
+        $tgz = Get-ChildItem -Path $tmpDir -Filter "accsw-*.tgz" | Select-Object -First 1
         if ($tgz) {
           Write-Host "Installing accsw from GitHub Release tarball ($($tgz.Name))..." -ForegroundColor Cyan
           & npm.cmd install -g $tgz.FullName

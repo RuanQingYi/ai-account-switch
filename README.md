@@ -49,11 +49,17 @@ Developers juggling multiple plans across **Claude Code**, **OpenAI Codex / Code
 
 ## One-Line Installation
 
-> **Requirement:** Node.js `>= 22.0.0` (`npm` included) and `git`.
+> **Requirement:** Node.js `>= 22.0.0` (`npm` included).
 
-### While This Repository Is Private
+### Quickest (via npm)
 
-Run one line on any machine that already has GitHub access (via Git Credential Manager, `gh auth login`, or SSH key):
+```bash
+npm install -g accsw
+```
+
+### From GitHub (Private Repo / Pre-Release Testing)
+
+For machines with GitHub access (via Git Credential Manager, `gh auth login && gh auth setup-git`, or SSH key):
 
 ```powershell
 # HTTPS (Windows / macOS / Linux; --allow-git=all required on npm 12+)
@@ -65,7 +71,7 @@ npm install -g --allow-git=all git+https://github.com/RuanQingYi/ai-account-swit
 npm install -g --allow-git=all git+ssh://git@github.com/RuanQingYi/ai-account-switch.git
 ```
 
-Or install via the bootstrap scripts using authenticated `gh` CLI (auto-prefers prebuilt release `.tgz` when available, otherwise falls back to `npm install -g git+...`):
+Or install via the bootstrap scripts using authenticated `gh` CLI (auto-prefers prebuilt release `.tgz` when available, otherwise falls back to `npm install -g --allow-git=all git+...`):
 
 ```powershell
 # Windows (PowerShell)
@@ -77,12 +83,7 @@ gh api repos/RuanQingYi/ai-account-switch/contents/scripts/install.ps1 --jq '.co
 gh api repos/RuanQingYi/ai-account-switch/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
-### Once Public / Published to npm
-
-```bash
-# Cross-platform via npm
-npm install -g ai-account-switch
-```
+### Standalone Bootstrap (Once Repo Is Public)
 
 ```powershell
 # Windows standalone bootstrap
