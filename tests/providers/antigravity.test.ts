@@ -171,4 +171,239 @@ describe('AntigravityAdapter', () => {
     expect(found.consumer).toEqual({ clientId: fakeConsumerId, clientSecret: fakeConsumerSecret });
     expect(found.gcp).toEqual({ clientId: fakeGcpId, clientSecret: fakeGcpSecret });
   });
+
+  it('downgrades expired Ultra accounts to Free on 403 summary and marks new Free accounts cleanly', async () => {
+    const home = path.join(getAccswHome(), 'agy-test-free-downgrade');
+    const cliDir = path.join(home, 'gemini-cli');
+    const tokenFile = path.join(cliDir, 'antigravity-oauth-token');
+    process.env.AGY_AUTH_AGY_TOKEN_FILE = tokenFile;
+    process.env.AGY_AUTH_DESKTOP_TOKEN_FILE = path.join(home, 'jetski-standalone-oauth-token');
+    process.env.AGY_AUTH_STORAGE = 'file';
+    process.env.AGY_DESKTOP_HOME = path.join(home, 'desktop-missing');
+
+    await fsp.mkdir(cliDir, { recursive: true });
+    await fsp.writeFile(
+      tokenFile,
+      makeAgyTokenJson({ email: 'was-ultra@gmail.com', sub: 'google-sub-ultra-exp', authMethod: 'consumer' }),
+    );
+
+    let expired = false;
+    const mockHttp: HttpTransport = {
+      async request(url) {
+        if (url.includes('loadCodeAssist')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify(
+              expired
+                ? { paidTier: { id: 'free-tier' }, currentTier: { id: 'free-tier' } }
+                : { paidTier: { id: 'g1-ultra-tier' }, currentTier: { id: 'free-tier' } },
+            ),
+          };
+        }
+        if (url.includes('retrieveUserQuotaSummary')) {
+          if (expired) {
+            return {
+              status: 403,
+              headers: {},
+              body: JSON.stringify({ error: { code: 403, message: 'No valid license' } }),
+            };
+          }
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  buckets: [
+                    { window: '5h', remainingFraction: 0.99, resetTime: '2026-11-26T22:00:00Z' },
+                    { window: 'weekly', remainingFraction: 0.93, resetTime: '2026-12-03T17:00:00Z' },
+                  ],
+                },
+              ],
+            }),
+          };
+        }
+        if (url.includes('retrieveUserQuota')) {
+          return { status: 200, headers: {}, body: JSON.stringify({ buckets: [] }) };
+        }
+        return { status: 404, headers: {}, body: '{}' };
+      },
+    };
+
+    const mgr = new AccountSwitchManager({
+      home: path.join(home, 'accsw'),
+      osSecurity: new MemoryOsSecurityBackend(),
+      http: mockHttp,
+    });
+    const acc = await mgr.captureCurrentAccount('antigravity');
+
+    const before = await mgr.getState({ refresh: true, forceRefresh: true });
+    const row1 = before.providers.antigravity.accounts.find((r) => r.account.id === acc.id);
+    expect(row1?.account.plan).toBe('Ultra');
+    expect(row1?.usage?.plan).toBe('Ultra');
+    expect(row1?.usage?.fiveHour?.remainingPct).toBe(99);
+
+    expired = true;
+    const after = await mgr.getState({ refresh: true, forceRefresh: true });
+    const row2 = after.providers.antigravity.accounts.find((r) => r.account.id === acc.id);
+    expect(row2?.account.plan).toBe('Free');
+    expect(row2?.usage?.plan).toBe('Free');
+    expect(row2?.usage?.stale).toBe(false);
+    expect(row2?.usage?.error).toBeUndefined();
+    expect(row2?.usage?.fiveHour).toBeUndefined();
+    expect(row2?.usage?.weekly).toBeUndefined();
+    expect(row2?.usage?.groups).toBeUndefined();
+
+    // Brand-new Free account with 403 on retrieveUserQuotaSummary
+    await fsp.writeFile(
+      tokenFile,
+      makeAgyTokenJson({ email: 'brandnew-free@gmail.com', sub: 'google-sub-free-new', authMethod: 'consumer' }),
+    );
+    const freeAcc = await mgr.captureCurrentAccount('antigravity');
+    const state3 = await mgr.getState({ refresh: true, forceRefresh: true });
+    const row3 = state3.providers.antigravity.accounts.find((r) => r.account.id === freeAcc.id);
+    expect(row3?.account.plan).toBe('Free');
+    expect(row3?.usage?.plan).toBe('Free');
+    expect(row3?.usage?.error).toBeUndefined();
+  });
+
+  it('refuses to overwrite outgoing vault slot when live credential drifted to another account', async () => {
+    const home = path.join(getAccswHome(), 'agy-test-drift-guard');
+    const cliDir = path.join(home, 'gemini-cli');
+    const tokenFile = path.join(cliDir, 'antigravity-oauth-token');
+    process.env.AGY_AUTH_AGY_TOKEN_FILE = tokenFile;
+    process.env.AGY_AUTH_DESKTOP_TOKEN_FILE = path.join(home, 'jetski-standalone-oauth-token');
+    process.env.AGY_AUTH_STORAGE = 'file';
+    process.env.AGY_DESKTOP_HOME = path.join(home, 'desktop-missing');
+
+    await fsp.mkdir(cliDir, { recursive: true });
+    await fsp.writeFile(
+      tokenFile,
+      makeAgyTokenJson({ email: 'acct-a@gmail.com', sub: 'sub-a', authMethod: 'consumer' }),
+    );
+    const mgr = new AccountSwitchManager({
+      home: path.join(home, 'accsw'),
+      osSecurity: new MemoryOsSecurityBackend(),
+    });
+    const accA = await mgr.captureCurrentAccount('antigravity');
+
+    const credB = makeAgyTokenJson({ email: 'acct-b@gmail.com', sub: 'sub-b', authMethod: 'consumer' });
+    await fsp.writeFile(tokenFile, credB);
+    const accB = await mgr.captureCurrentAccount('antigravity');
+
+    // Switch back to A, then simulate live token drift back onto B before switching from A -> B
+    await mgr.switchAccount('antigravity', accA.id, { force: true });
+    await fsp.writeFile(tokenFile, credB);
+
+    const res = await mgr.switchAccount('antigravity', accB.id);
+    expect(res.switched).toBe(true);
+    expect(res.warnings.some((w) => w.includes('did not match outgoing account'))).toBe(true);
+
+    const vaultA = await mgr.vault.loadSecret('antigravity', accA.id);
+    expect(vaultA).toBeTruthy();
+    expect(parseAgyCredential(vaultA!).email).toBe('acct-a@gmail.com');
+  });
+
+  it('detects live-vs-registry drift and re-syncs when switching to already-active account without force', async () => {
+    const home = path.join(getAccswHome(), 'agy-test-live-drift-repair');
+    const cliDir = path.join(home, 'gemini-cli');
+    const tokenFile = path.join(cliDir, 'antigravity-oauth-token');
+    process.env.AGY_AUTH_AGY_TOKEN_FILE = tokenFile;
+    process.env.AGY_AUTH_DESKTOP_TOKEN_FILE = path.join(home, 'jetski-standalone-oauth-token');
+    process.env.AGY_AUTH_STORAGE = 'file';
+    process.env.AGY_DESKTOP_HOME = path.join(home, 'desktop-missing');
+
+    await fsp.mkdir(cliDir, { recursive: true });
+    await fsp.writeFile(
+      tokenFile,
+      makeAgyTokenJson({ email: 'acct-a@gmail.com', sub: 'sub-a', authMethod: 'consumer' }),
+    );
+    const mgr = new AccountSwitchManager({
+      home: path.join(home, 'accsw'),
+      osSecurity: new MemoryOsSecurityBackend(),
+    });
+    const accA = await mgr.captureCurrentAccount('antigravity');
+
+    const credB = makeAgyTokenJson({ email: 'acct-b@gmail.com', sub: 'sub-b', authMethod: 'consumer' });
+    await fsp.writeFile(tokenFile, credB);
+    const accB = await mgr.captureCurrentAccount('antigravity');
+
+    // Switch back to A normally: live credential now matches active A
+    await mgr.switchAccount('antigravity', accA.id);
+    const cleanState = await mgr.getState({ offline: true });
+    expect(cleanState.providers.antigravity.liveDrift).toBeUndefined();
+    expect(cleanState.alerts.some((a) => a.id === 'agy-drift')).toBe(false);
+
+    // Switching to A while live already matches A is still a no-op
+    const noopRes = await mgr.switchAccount('antigravity', accA.id);
+    expect(noopRes.switched).toBe(false);
+    expect(noopRes.reason).toBe('already_active');
+
+    // Simulate a long-running stale agy.EXE refreshing and overwriting live credential back to B
+    await fsp.writeFile(tokenFile, credB);
+
+    const driftedState = await mgr.getState({ offline: true });
+    expect(driftedState.providers.antigravity.liveDrift).toEqual({
+      kind: 'account_mismatch',
+      source: 'file',
+      expectedAccountId: accA.id,
+      expectedEmail: 'acct-a@gmail.com',
+      liveAccountId: accB.id,
+      liveEmail: 'acct-b@gmail.com',
+    });
+    const driftAlert = driftedState.alerts.find((a) => a.id === 'agy-drift');
+    expect(driftAlert?.severity).toBe('warn');
+    expect(driftAlert?.detail).toContain('acct-a@gmail.com');
+    expect(driftAlert?.detail).toContain('acct-b@gmail.com');
+
+    // Switching to already-active A without --force detects drift, repairs live store, and preserves vault A + previousAccountId
+    const repairRes = await mgr.switchAccount('antigravity', accA.id, { target: 'cli' });
+    expect(repairRes.switched).toBe(true);
+    expect(repairRes.reason).toContain('repaired_live_drift');
+    expect(repairRes.warnings.some((w) => w.includes('re-synced'))).toBe(true);
+
+    const liveAfter = await fsp.readFile(tokenFile, 'utf8');
+    expect(parseAgyCredential(liveAfter).email).toBe('acct-a@gmail.com');
+
+    const vaultAAfter = await mgr.vault.loadSecret('antigravity', accA.id);
+    expect(parseAgyCredential(vaultAAfter!).email).toBe('acct-a@gmail.com');
+
+    const afterState = await mgr.getState({ offline: true });
+    expect(afterState.providers.antigravity.liveDrift).toBeUndefined();
+    expect(afterState.providers.antigravity.previousAccountId).toBe(accB.id);
+    expect(afterState.alerts.some((a) => a.id === 'agy-drift')).toBe(false);
+
+    const postRepairNoop = await mgr.switchAccount('antigravity', accA.id);
+    expect(postRepairNoop.switched).toBe(false);
+    expect(postRepairNoop.reason).toBe('already_active');
+  });
+
+  it('prepareAgySessionDir isolates oauth token while linking config and conversation brain', async () => {
+    const { prepareAgySessionDir } = await import('../../packages/providers/src/antigravity/index.js');
+    const base = path.join(getAccswHome(), 'agy-isolated-test');
+    const fakeRealHome = path.join(base, 'real-home');
+    await fsp.mkdir(path.join(fakeRealHome, '.gemini', 'config', 'skills'), { recursive: true });
+    await fsp.mkdir(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'brain', 'conv-1'), { recursive: true });
+    await fsp.writeFile(path.join(fakeRealHome, '.gemini', 'config', 'settings.json'), '{"ok":true}');
+    await fsp.writeFile(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"live":true}');
+
+    const sessionHome = await prepareAgySessionDir({
+      home: path.join(base, 'accsw-home'),
+      accountId: 'agy_isolated_1',
+      payloadSerialized: '{"isolated":true}',
+      realHome: fakeRealHome,
+    });
+
+    const isolatedToken = await fsp.readFile(path.join(sessionHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8');
+    expect(isolatedToken.trim()).toBe('{"isolated":true}');
+    const linkedCfg = await fsp.readFile(path.join(sessionHome, '.gemini', 'config', 'settings.json'), 'utf8');
+    expect(linkedCfg).toBe('{"ok":true}');
+    const linkedStat = await fsp.stat(path.join(sessionHome, '.gemini', 'antigravity-cli', 'brain', 'conv-1'));
+    expect(linkedStat.isDirectory()).toBe(true);
+    // Live oauth token stays untouched
+    const liveToken = await fsp.readFile(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8');
+    expect(liveToken).toBe('{"live":true}');
+  });
 });
