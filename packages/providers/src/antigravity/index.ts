@@ -10,6 +10,7 @@ import {
   type OsSecurityBackend,
   type SwitchResult,
   type UsageSnapshot,
+  accountDisplayLabel,
   atomicWriteFile,
   ensurePrivateDir,
   getSessionsDir,
@@ -44,6 +45,16 @@ import {
 } from './storage.js';
 import { fetchAgyUsage } from './usage.js';
 
+export interface AgyDriftInfo {
+  driftDetected: boolean;
+  source?: 'keyring' | 'file';
+  kind?: 'storage_mismatch' | 'account_mismatch' | 'missing_live';
+  liveAccountId?: string;
+  liveEmail?: string;
+  expectedAccountId?: string;
+  expectedEmail?: string;
+}
+
 export class AntigravityAdapter implements ProviderAdapter {
   public readonly id = 'antigravity' as const;
   public readonly displayName = 'Antigravity';
@@ -54,11 +65,53 @@ export class AntigravityAdapter implements ProviderAdapter {
     private readonly http: HttpTransport,
   ) {}
 
-  async checkDrift(): Promise<{ driftDetected: boolean; source?: 'keyring' | 'file' }> {
+  async checkDrift(expected?: AccountRecord): Promise<AgyDriftInfo> {
     try {
       const live = await readLiveAgyCredential(this.osSecurity);
-      return { driftDetected: live.driftDetected, source: live.source };
+      if (expected) {
+        const emailMatches =
+          Boolean(live.parsed.email) &&
+          live.parsed.email!.toLowerCase() === expected.email.toLowerCase();
+        if (live.parsed.accountId !== expected.id && !emailMatches) {
+          return {
+            driftDetected: true,
+            source: live.source,
+            kind: 'account_mismatch',
+            liveAccountId: live.parsed.accountId,
+            liveEmail: live.parsed.email,
+            expectedAccountId: expected.id,
+            expectedEmail: expected.email,
+          };
+        }
+      }
+      if (live.driftDetected) {
+        return {
+          driftDetected: true,
+          source: live.source,
+          kind: 'storage_mismatch',
+          liveAccountId: live.parsed.accountId,
+          liveEmail: live.parsed.email,
+          expectedAccountId: expected?.id,
+          expectedEmail: expected?.email,
+        };
+      }
+      return {
+        driftDetected: false,
+        source: live.source,
+        liveAccountId: live.parsed.accountId,
+        liveEmail: live.parsed.email,
+        expectedAccountId: expected?.id,
+        expectedEmail: expected?.email,
+      };
     } catch {
+      if (expected) {
+        return {
+          driftDetected: true,
+          kind: 'missing_live',
+          expectedAccountId: expected.id,
+          expectedEmail: expected.email,
+        };
+      }
       return { driftDetected: false };
     }
   }
@@ -108,12 +161,13 @@ export class AntigravityAdapter implements ProviderAdapter {
       }
     }
 
+    const manualAlias = opts.alias?.trim() || undefined;
     const account: AccountRecord = {
       id: parsed.accountId,
       provider: 'antigravity',
       slot: opts.slot,
       email: (opts.emailOverride || parsed.email || `${parsed.accountId}@google.local`).toLowerCase(),
-      alias: opts.alias,
+      ...(manualAlias ? { alias: manualAlias, aliasManual: true } : {}),
       authMethod: parsed.authMethod,
       externalIds: {
         ...(parsed.sub ? { sub: parsed.sub } : {}),
@@ -181,12 +235,13 @@ export class AntigravityAdapter implements ProviderAdapter {
           ...(extra?.region ? { region: extra.region } : {}),
         };
         const parsed = parseAgyCredential(JSON.stringify(tokenDoc));
+        const manualAlias = extra?.alias?.trim() || undefined;
         const account: AccountRecord = {
           id: parsed.accountId,
           provider: 'antigravity',
           slot: extra?.slot ?? 1,
           email: (parsed.email || `${parsed.accountId}@google.local`).toLowerCase(),
-          alias: extra?.alias,
+          ...(manualAlias ? { alias: manualAlias, aliasManual: true } : {}),
           authMethod: parsed.authMethod,
           externalIds: {
             ...(parsed.sub ? { sub: parsed.sub } : {}),
@@ -214,13 +269,14 @@ export class AntigravityAdapter implements ProviderAdapter {
       projectId: opts.gcpProject,
       region: opts.gcpRegion,
     });
+    const manualAlias = opts.alias?.trim() || undefined;
     return {
       account: {
         id: parsed.accountId,
         provider: 'antigravity',
         slot: opts.slot,
         email: (parsed.email || `${parsed.accountId}@google.local`).toLowerCase(),
-        alias: opts.alias,
+        ...(manualAlias ? { alias: manualAlias, aliasManual: true } : {}),
         authMethod: parsed.authMethod,
         externalIds: {
           ...(parsed.sub ? { sub: parsed.sub } : {}),
@@ -247,10 +303,29 @@ export class AntigravityAdapter implements ProviderAdapter {
     const warnings: string[] = [];
     const knownIds = opts.allKnownAccountIds ?? [target.id];
 
-    if (!opts.force && opts.saveOutgoing) {
+    const targetEmailMatches =
+      Boolean(parsedTarget.email) &&
+      parsedTarget.email!.toLowerCase() === target.email.toLowerCase();
+    if (parsedTarget.accountId !== target.id && !targetEmailMatches) {
+      warnings.push(
+        `Stored vault credential for ${target.email} belongs to ${parsedTarget.email ?? parsedTarget.accountId}; re-login this account to repair.`,
+      );
+    }
+
+    if (!opts.force && opts.saveOutgoing && opts.fromAccountId) {
       const live = await readLiveAgyCredential(this.osSecurity).catch(() => null);
-      if (live) {
+      const outgoingMatches =
+        live &&
+        (live.parsed.accountId === opts.fromAccountId ||
+          (Boolean(opts.fromAccountEmail) &&
+            Boolean(live.parsed.email) &&
+            live.parsed.email!.toLowerCase() === opts.fromAccountEmail!.toLowerCase()));
+      if (outgoingMatches) {
         await opts.saveOutgoing(live.parsed.rawJson, live.parsed.fingerprint);
+      } else if (live) {
+        warnings.push(
+          `Live Antigravity credential (${live.parsed.email ?? live.parsed.accountId}) did not match outgoing account ${opts.fromAccountEmail ?? opts.fromAccountId}; skipped overwriting outgoing vault slot.`,
+        );
       }
     }
 
@@ -304,7 +379,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       switched: true,
       fromAccountId: opts.fromAccountId,
       toAccountId: target.id,
-      toLabel: target.alias ? `${target.alias} (${target.email})` : target.email,
+      toLabel: accountDisplayLabel(target),
       impact,
       warnings,
     };
@@ -344,7 +419,12 @@ export class AntigravityAdapter implements ProviderAdapter {
     vaultPayloadSerialized: string,
   ): Promise<string | null> {
     const live = await readLiveAgyCredential(this.osSecurity).catch(() => null);
-    if (!live || live.parsed.accountId !== account.id) return null;
+    const matchesAccount =
+      live &&
+      (live.parsed.accountId === account.id ||
+        (Boolean(live.parsed.email) &&
+          live.parsed.email!.toLowerCase() === account.email.toLowerCase()));
+    if (!matchesAccount) return null;
     const vaultParsed = parseAgyCredential(vaultPayloadSerialized);
     const liveTok = live.parsed.tokenFile.token;
     const vaultTok = vaultParsed.tokenFile.token;
@@ -358,11 +438,11 @@ export class AntigravityAdapter implements ProviderAdapter {
   }
 
   async launchSession(account: AccountRecord, payloadSerialized: string, args: string[]): Promise<number> {
-    const safeId = account.id.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const sessionHome = path.join(getSessionsDir(this.home), 'antigravity', safeId);
-    const cliDir = path.join(sessionHome, '.gemini', 'antigravity-cli');
-    await ensurePrivateDir(cliDir);
-    await atomicWriteFile(path.join(cliDir, 'antigravity-oauth-token'), `${payloadSerialized}\n`, 0o600);
+    const sessionHome = await prepareAgySessionDir({
+      home: this.home,
+      accountId: account.id,
+      payloadSerialized,
+    });
 
     const exe = (await findAgyBinary()) ?? 'agy';
     const env: NodeJS.ProcessEnv = {
@@ -380,4 +460,32 @@ export class AntigravityAdapter implements ProviderAdapter {
       child.on('close', (code) => resolve(code ?? 0));
     });
   }
+}
+
+export async function prepareAgySessionDir(opts: {
+  home: string;
+  accountId: string;
+  payloadSerialized: string;
+  realHome?: string;
+}): Promise<string> {
+  const safeId = opts.accountId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const sessionHome = path.join(getSessionsDir(opts.home), 'antigravity', safeId);
+  const geminiDir = path.join(sessionHome, '.gemini');
+  const cliDir = path.join(geminiDir, 'antigravity-cli');
+  await ensurePrivateDir(cliDir);
+  await atomicWriteFile(path.join(cliDir, 'antigravity-oauth-token'), `${opts.payloadSerialized}\n`, 0o600);
+
+  // Preserve global rules/skills/plugins and conversation brain while keeping the oauth token strictly isolated.
+  const sourceHome = opts.realHome ?? os.homedir();
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const pairs: ReadonlyArray<readonly [string, string]> = [
+    [path.join(sourceHome, '.gemini', 'config'), path.join(geminiDir, 'config')],
+    [path.join(sourceHome, '.gemini', 'antigravity-cli', 'brain'), path.join(cliDir, 'brain')],
+  ];
+  for (const [src, dst] of pairs) {
+    if (path.resolve(src) !== path.resolve(dst) && fs.existsSync(src) && !fs.existsSync(dst)) {
+      await fsp.symlink(src, dst, linkType).catch(() => {});
+    }
+  }
+  return sessionHome;
 }
