@@ -386,7 +386,9 @@ describe('AntigravityAdapter', () => {
     const fakeRealHome = path.join(base, 'real-home');
     await fsp.mkdir(path.join(fakeRealHome, '.gemini', 'config', 'skills'), { recursive: true });
     await fsp.mkdir(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'brain', 'conv-1'), { recursive: true });
+    await fsp.mkdir(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'conversations'), { recursive: true });
     await fsp.writeFile(path.join(fakeRealHome, '.gemini', 'config', 'settings.json'), '{"ok":true}');
+    await fsp.writeFile(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'conversations', 'conv-1.db'), 'sqlite-test');
     await fsp.writeFile(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), '{"live":true}');
 
     const sessionHome = await prepareAgySessionDir({
@@ -402,9 +404,118 @@ describe('AntigravityAdapter', () => {
     expect(linkedCfg).toBe('{"ok":true}');
     const linkedStat = await fsp.stat(path.join(sessionHome, '.gemini', 'antigravity-cli', 'brain', 'conv-1'));
     expect(linkedStat.isDirectory()).toBe(true);
+    const linkedConv = await fsp.readFile(path.join(sessionHome, '.gemini', 'antigravity-cli', 'conversations', 'conv-1.db'), 'utf8');
+    expect(linkedConv).toBe('sqlite-test');
     // Live oauth token stays untouched
     const liveToken = await fsp.readFile(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8');
     expect(liveToken).toBe('{"live":true}');
+  });
+
+  it('deduplicates Antigravity accounts without id_token/sub, reuses legacy IDs, preserves plan/sub, and keeps GCP separate', async () => {
+    const home = path.join(getAccswHome(), 'agy-dedup-test');
+    const cliDir = path.join(home, 'gemini-cli');
+    const tokenFile = path.join(cliDir, 'antigravity-oauth-token');
+    process.env.AGY_AUTH_AGY_TOKEN_FILE = tokenFile;
+    process.env.AGY_AUTH_DESKTOP_TOKEN_FILE = path.join(home, 'jetski-standalone-oauth-token');
+    process.env.AGY_AUTH_STORAGE = 'file';
+    process.env.AGY_DESKTOP_HOME = path.join(home, 'desktop-missing');
+    await fsp.mkdir(cliDir, { recursive: true });
+
+    const makeNoSubToken = (email: string, refreshToken: string) =>
+      JSON.stringify({
+        token: {
+          access_token: 'ya29.access',
+          token_type: 'Bearer',
+          refresh_token: refreshToken,
+          expiry: new Date(Date.now() + 3600_000).toISOString(),
+        },
+        auth_method: 'consumer',
+        id_token_email: email,
+      });
+
+    const mgr = new AccountSwitchManager({
+      home,
+      osSecurity: new MemoryOsSecurityBackend(),
+    });
+
+    // 1. Capture no-sub token, set plan, rotate refresh_token, re-capture -> must overwrite same account & preserve alias/plan
+    await fsp.writeFile(tokenFile, makeNoSubToken('dup@gmail.com', '1//refresh-v1'));
+    const first = await mgr.captureCurrentAccount('antigravity', { alias: 'mydup' });
+    await mgr.registry.mutate((reg) => {
+      const target = reg.accounts.find((a) => a.provider === 'antigravity' && a.id === first.id);
+      if (target) target.plan = 'Pro';
+    });
+
+    await fsp.writeFile(tokenFile, makeNoSubToken('dup@gmail.com', '1//refresh-v2'));
+    const second = await mgr.captureCurrentAccount('antigravity');
+    expect(second.id).toBe(first.id);
+    expect(second.slot).toBe(first.slot);
+    expect(second.alias).toBe('mydup');
+    expect(second.plan).toBe('Pro');
+
+    let reg = await mgr.registry.load();
+    expect(reg.accounts.filter((a) => a.provider === 'antigravity')).toHaveLength(1);
+    const savedVault = await mgr.vault.loadSecret('antigravity', first.id);
+    expect(parseAgyCredential(savedVault!).tokenFile.token.refresh_token).toBe('1//refresh-v2');
+
+    // 2. Pre-existing legacy fingerprint-ID account with sub & plan -> re-capture without sub reuses legacy ID & preserves sub/alias/plan
+    await mgr.registry.mutate((draft) => {
+      mgr.registry.upsertAccount(draft, {
+        id: 'acct_legacy1234',
+        provider: 'antigravity',
+        slot: mgr.registry.nextSlot(draft, 'antigravity'),
+        email: 'legacy@gmail.com',
+        alias: 'leg',
+        aliasManual: true,
+        authMethod: 'consumer',
+        externalIds: { sub: 'sub-legacy' },
+        plan: 'Pro',
+        addedAt: new Date().toISOString(),
+      });
+    });
+
+    await fsp.writeFile(tokenFile, makeNoSubToken('legacy@gmail.com', '1//refresh-leg-v2'));
+    const legacyUpdated = await mgr.captureCurrentAccount('antigravity');
+    expect(legacyUpdated.id).toBe('acct_legacy1234');
+    expect(legacyUpdated.slot).toBe(2);
+    expect(legacyUpdated.alias).toBe('leg');
+    expect(legacyUpdated.plan).toBe('Pro');
+    expect(legacyUpdated.externalIds.sub).toBe('sub-legacy');
+    const legacyVault = await mgr.vault.loadSecret('antigravity', 'acct_legacy1234');
+    expect(parseAgyCredential(legacyVault!).tokenFile.token.refresh_token).toBe('1//refresh-leg-v2');
+
+    // 3. GCP account with the same email + projectId stays distinct from consumer
+    const gcpAcc = await mgr.captureCurrentAccount('antigravity', {
+      gcpProject: 'proj-1',
+      gcpRegion: 'us-central1',
+    });
+    expect(gcpAcc.id).not.toBe('acct_legacy1234');
+    expect(gcpAcc.authMethod).toBe('gcp');
+    expect(gcpAcc.externalIds.projectId).toBe('proj-1');
+
+    // 4. commitAntigravityAccount (used by `accsw login agy`) also deduplicates by email
+    const loginPayload = makeNoSubToken('dup@gmail.com', '1//refresh-v3');
+    const committed = await mgr.commitAntigravityAccount({
+      account: {
+        id: 'acct_different99',
+        provider: 'antigravity',
+        slot: 99,
+        email: 'dup@gmail.com',
+        authMethod: 'consumer',
+        externalIds: {},
+        addedAt: new Date().toISOString(),
+      },
+      payloadSerialized: loginPayload,
+    });
+    expect(committed.id).toBe(first.id);
+    expect(committed.slot).toBe(first.slot);
+    expect(committed.alias).toBe('mydup');
+    expect(committed.plan).toBe('Pro');
+
+    reg = await mgr.registry.load();
+    expect(reg.accounts.filter((a) => a.provider === 'antigravity')).toHaveLength(3);
+    const dupVaultAfterLogin = await mgr.vault.loadSecret('antigravity', first.id);
+    expect(parseAgyCredential(dupVaultAfterLogin!).tokenFile.token.refresh_token).toBe('1//refresh-v3');
   });
 
   it('buildIsolatedAgyEnv forces file token storage and strips outer path/keyring overrides', async () => {

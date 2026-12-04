@@ -28,7 +28,7 @@ import {
   selectManualSwitchTarget,
   withFileLock,
 } from '@accsw/core';
-import { AntigravityAdapter } from './antigravity/index.js';
+import { AntigravityAdapter, findMatchingAntigravityAccount } from './antigravity/index.js';
 import { ClaudeAdapter } from './claude/index.js';
 import {
   codexAccountIdFromRecordKey,
@@ -650,13 +650,15 @@ export class AccountSwitchManager {
     const adapter = this.getAdapter(provider);
     return await this.registry.mutate(async (reg) => {
       const slot = this.registry.nextSlot(reg, provider);
-      const knownIds = reg.accounts.filter((a) => a.provider === provider).map((a) => a.id);
+      const agyAccounts = reg.accounts.filter((a) => a.provider === provider);
+      const knownIds = agyAccounts.map((a) => a.id);
       const captured =
         provider === 'antigravity'
           ? await this.antigravity.captureCurrentAccount({
               ...opts,
               slot,
               knownAccountIds: knownIds,
+              existingAccounts: agyAccounts,
             })
           : await adapter.captureCurrentAccount({ ...opts, slot });
 
@@ -695,11 +697,33 @@ export class AccountSwitchManager {
     return saved;
   }
 
+  public async commitAntigravityAccount(captured: {
+    account: AccountRecord;
+    payloadSerialized: string;
+  }): Promise<AccountRecord> {
+    return await this.registry.mutate(async (reg) => {
+      const slot = this.registry.nextSlot(reg, 'antigravity');
+      return this.commitCapturedCodexOrProvider(reg, 'antigravity', {
+        account: { ...captured.account, slot },
+        payloadSerialized: captured.payloadSerialized,
+      });
+    });
+  }
+
   private async commitCapturedCodexOrProvider(
     reg: RegistryData,
     provider: ProviderId,
     captured: { account: AccountRecord; payloadSerialized: string },
   ): Promise<AccountRecord> {
+    if (provider === 'antigravity') {
+      const matched = findMatchingAntigravityAccount(reg.accounts, captured.account);
+      if (matched && matched.id !== captured.account.id) {
+        captured = {
+          ...captured,
+          account: { ...captured.account, id: matched.id },
+        };
+      }
+    }
     captured.account.quarantined = false;
     delete captured.account.quarantineReason;
 
