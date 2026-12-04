@@ -445,14 +445,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     });
 
     const exe = (await findAgyBinary()) ?? 'agy';
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      HOME: sessionHome,
-      USERPROFILE: sessionHome,
-      AGY_AUTH_STORAGE: 'file',
-    };
-    delete env.DBUS_SESSION_BUS_ADDRESS;
-    delete env.XDG_RUNTIME_DIR;
+    const env = buildIsolatedAgyEnv(sessionHome);
 
     return await new Promise<number>((resolve, reject) => {
       const child = spawn(exe, args, { stdio: 'inherit', env });
@@ -460,6 +453,26 @@ export class AntigravityAdapter implements ProviderAdapter {
       child.on('close', (code) => resolve(code ?? 0));
     });
   }
+}
+
+export function buildIsolatedAgyEnv(
+  sessionHome: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    HOME: sessionHome,
+    USERPROFILE: sessionHome,
+    AGY_AUTH_STORAGE: 'file',
+    // Force agy.exe to read <USERPROFILE>\.gemini\antigravity-cli\antigravity-oauth-token instead of OS keyring
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+  };
+  delete env.DBUS_SESSION_BUS_ADDRESS;
+  delete env.XDG_RUNTIME_DIR;
+  delete env.AGY_AUTH_AGY_TOKEN_FILE;
+  delete env.ANTIGRAVITY_GEMINI_DIR;
+  delete env.ANTIGRAVITY_APP_DATA_DIR;
+  return env;
 }
 
 export async function prepareAgySessionDir(opts: {
