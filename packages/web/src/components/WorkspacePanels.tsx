@@ -297,7 +297,7 @@ export function MigrateDoctorView({
           <div>
             <h2 className="text-sm font-semibold m-0">Legacy Migration (Read-only)</h2>
             <p className="text-xs m-0" style={{ color: 'var(--ink-muted)' }}>
-              Import accounts from cswap, codex-auth, and agy-auth without altering original files.
+              Import accounts from existing legacy local stores without altering original files.
             </p>
           </div>
           <div className="flex gap-2">

@@ -501,7 +501,7 @@ export function renderMigrateReport(report: MigrateReport): string {
 
   if (report.items.length === 0) {
     return renderBox(
-      [`${modePill} ${fg(PALETTE.muted, 'No legacy cswap, codex-auth, or agy-auth stores found.')}`],
+      [`${modePill} ${fg(PALETTE.muted, 'No legacy account stores found.')}`],
       { title: rainbowText('LEGACY MIGRATION', 0.2, true), width, rainbowBorder: true },
     );
   }

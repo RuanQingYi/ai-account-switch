@@ -31,7 +31,7 @@ import { readLocalCodexRolloutUsage } from './rollout.js';
 
 export class CodexAdapter implements ProviderAdapter {
   public readonly id = 'codex' as const;
-  public readonly displayName = 'Codex / Codext';
+  public readonly displayName = 'Codex';
 
   constructor(
     private readonly home: string,

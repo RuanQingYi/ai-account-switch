@@ -2,7 +2,7 @@
   <img src="./assets/logo.svg" alt="AI Account Switch logo" width="88" height="88" />
   <h1>AI Account Switch (<code>accsw</code>)</h1>
   <p>
-    <strong>One CLI, interactive TUI, and Mission Control Web UI to manage and switch accounts across Claude Code, Codex/Codext, and Google Antigravity.</strong>
+    <strong>One CLI, interactive TUI, and Mission Control Web UI to manage and switch accounts across Claude Code, OpenAI Codex, and Google Antigravity.</strong>
   </p>
 
   <p>
@@ -23,25 +23,25 @@
 </div>
 
 <p align="center">
-  <img src="./assets/dashboard-light.png" alt="AI Account Switch Mission Control Web UI" width="880" />
+  <img src="./assets/dashboard-light.png" alt="AI Account Switch Mission Control Web UI (Light)" width="880" />
 </p>
 
 <p align="center">
-  <i>Mission Control Web UI showing unified 5-hour &amp; weekly quotas, health pace alerts, and one-click switching across Claude Code, Codex/Codext, and Antigravity.</i>
+  <i>Mission Control Web UI (v1.1.0) showing unified 5-hour &amp; weekly quotas, Team/Business seat tiers, multi-workspace labels, health radar alerts, and one-click switching across Claude Code, Codex, and Antigravity.</i>
 </p>
 
 ---
 
 ## Why `accsw`?
 
-Developers juggling multiple plans across **Claude Code**, **OpenAI Codex / Codext**, and **Google Antigravity** previously had to install and remember three separate account switchers (`cswap`, `codex-auth` / `codext`, and `agy-auth`), each with different storage paths, flags, and safety caveats.
+Developers juggling multiple plans across **Claude Code**, **OpenAI Codex**, and **Google Antigravity** often have to track separate login stores, quota windows, workspaces, and lockfiles across different terminals and IDEs.
 
-**AI Account Switch (`accsw`)** replaces all three with a single cross-platform tool:
+**AI Account Switch (`accsw`)** unifies all three workflows into a single cross-platform tool:
 
 - **One command vocabulary** across every provider (`accsw status`, `accsw switch`, `accsw rotate`, `accsw auto`, `accsw preset`, `accsw ui`).
-- **Three interfaces out of the box**: fast scriptable CLI (`--json`), zero-dependency terminal TUI (`accsw`), and localhost Web Dashboard (`accsw ui`).
+- **Three interfaces out of the box**: fast scriptable CLI (`--json`), zero-dependency terminal TUI (`accsw`), and localhost Web Dashboard (`accsw ui`) with Light/Dark/System themes.
 - **Provider-native fidelity** — preserves every provider's exact lock protocol, hot-reload mechanism, keyring mirror, and profile isolation without breaking running sessions.
-- **Read-only legacy migration**: import existing accounts from `cswap`, `codex-auth`, and encrypted `agy-auth` without modifying your legacy stores.
+- **Read-only store import**: migrate accounts from existing local stores without modifying or deleting the original files.
 - **Native Windows Win32 FFI (`koffi`)**: direct DPAPI encryption, Credential Manager access, and WinHTTP proxy detection without spawning external `powershell.exe` shells for secrets.
 - **Encrypted at rest**: credentials stored in an AES-256-GCM vault wrapped by Windows DPAPI, macOS Keychain, or Linux Secret Service.
 
@@ -118,8 +118,8 @@ When `npm install -g git+...` clones this repository, `scripts/prepare.mjs` buil
 | Provider | CLI Aliases | Key Capabilities Unified in `accsw` |
 | :--- | :--- | :--- |
 | **Claude Code** | `claude`, `cc`, `claude-code` | Strict 3-lock `proper-lockfile` coordination; preserves `SHARED_CREDENTIAL_KEYS` (`mcpOAuth`, `pluginSecrets`, `trustedDeviceToken`); surgical `.claude.json` (`oauthAccount` / `primaryApiKey`) patching; serialized OAuth refresh consume gate; Team/Enterprise `Standard`/`Premium` seat tier detection; `429` exponential backoff floor (`60s`–`600s`, immune to `retry-after: 0`); setup-token & API key registration; isolated `CLAUDE_CONFIG_DIR` sessions (`accsw run`) with shared history junction support. |
-| **Codex / Codext** | `codex`, `cx`, `codext` | JWT multi-workspace separation (`user_id::account_id`); Business `Standard`/`Premium` seat tier detection; automatic sibling paid workspace discovery on `login`/`add`; isolated temporary `CODEX_HOME` login (`accsw login codex`) preventing `codex-cli` from revoking active tokens; sibling token propagation, `workspace_mismatch` detection, and `401 token_revoked` quarantine with automatic recovery; `OPENAI_API_KEY` support; bidirectional CPA JSON import/export; offline `rollout-*.jsonl` fallback; `codext` daemon `reload-auth` hot-reload; Codex Desktop App launcher (`accsw codex app`); 2-step guarded Reset Credit redemption with UUID v4 idempotency. |
-| **Antigravity** | `antigravity`, `agy` | Dual OS keyring (`gemini:antigravity`) + CLI/Desktop mirrors + drift check; per-account `installation_id` & `.updaterId`; GCP PayGo `settings.json` sync; Electron Desktop whitelist snapshot/restore & `--relaunch`; PKCE OAuth with runtime binary SHA-256 discovery (`--via-agy` supported); Cloud Code Assist grouped quotas. |
+| **OpenAI Codex** | `codex`, `cx` | JWT multi-workspace separation (`user_id::account_id`); Business `Standard`/`Premium` seat tier detection; automatic sibling paid workspace discovery on `login`/`add`; isolated temporary `CODEX_HOME` login (`accsw login codex`) preventing `codex-cli` from revoking active tokens; sibling token propagation, `workspace_mismatch` detection, and `401 token_revoked` quarantine with automatic recovery; `OPENAI_API_KEY` support; bidirectional CPA JSON import/export; offline `rollout-*.jsonl` fallback; daemon reload/restart coordination; Codex Desktop App launcher (`accsw codex app`); 2-step guarded Reset Credit redemption with UUID v4 idempotency. |
+| **Antigravity** | `antigravity`, `agy` | Dual OS keyring (`gemini:antigravity`) + CLI/Desktop mirrors + drift check; per-account `installation_id` & `.updaterId`; GCP PayGo `settings.json` sync; Electron Desktop whitelist snapshot/restore & `--relaunch`; isolated `accsw run agy` sessions linking config/conversation brain with forced file token storage; PKCE OAuth with runtime binary SHA-256 discovery (`--via-agy` supported); Cloud Code Assist grouped quotas. |
 
 ---
 
@@ -129,9 +129,9 @@ When `npm install -g git+...` clones this repository, `scripts/prepare.mjs` buil
 # 1. Diagnose installed CLIs, live stores, keyring health, and proxy settings (read-only)
 $ accsw doctor
 
-# 2. Import existing accounts from cswap, codex-auth, and agy-auth (read-only on legacy dirs)
-$ accsw migrate --from all --dry-run
-$ accsw migrate --from all
+# 2. Optional: preview and import accounts from existing local stores (read-only)
+$ accsw migrate --dry-run
+$ accsw migrate
 
 # 3. Or sign in / capture accounts (use `accsw login codex` when adding extra Codex accounts)
 $ accsw add claude --alias work-max
@@ -160,8 +160,16 @@ $ accsw ui       # Localhost Mission Control Web UI (127.0.0.1)
 
 ### Mission Control Web UI & Interactive TUI
 
-- **`accsw ui`** (add `--app` for standalone window mode on Windows): opens a responsive React 19 dashboard served over `127.0.0.1` with live SSE updates, Health Radar pace warnings, System/Light/Dark themes, Preset switcher, Auto-Switch tuner, Migrate & Doctor panel, and guarded modals.
+- **`accsw ui`** (add `--app` for standalone window mode on Windows): opens a responsive React 19 dashboard served over `127.0.0.1` with live SSE updates, Health Radar alerts, multi-workspace labels & `Standard`/`Premium` seat badges, `quarantined` status tooltips, System/Light/Dark themes, Workspace Presets, Auto-Switch tuner, Migrate & Doctor panel, and guarded modals.
 - **`accsw`** or **`accsw tui`**: opens an alternate-screen keyboard-driven terminal dashboard with zero runtime UI dependencies.
+
+<p align="center">
+  <img src="./assets/dashboard-dark.png" alt="AI Account Switch Mission Control Web UI (Dark)" width="880" />
+</p>
+
+<p align="center">
+  <img src="./assets/dashboard-autoswitch.png" alt="AI Account Switch Auto-Switch Engine View" width="880" />
+</p>
 
 ### Auto-Switch & Quota Rotation
 
@@ -193,7 +201,7 @@ $ accsw run claude
 ### Provider Utilities & Encrypted Portability
 
 ```console
-# Codex Desktop App bound to codext/codex
+# Codex Desktop App bound to the selected Codex CLI and home
 $ accsw codex app --id corp-biz
 
 # Redeem 1 paid Codex Reset Credit (requires interactive REDEEM prompt or --confirm)
@@ -229,8 +237,8 @@ flowchart LR
   Server["@accsw/server (127.0.0.1 Hono + SSE)"] --> Manager
   Web["@accsw/web (React 19 + Tailwind v4 UI)"] <-->|REST + SSE| Server
   Manager --> Claude["ClaudeAdapter (3-lock, .credentials.json, .claude.json)"]
-  Manager --> Codex["CodexAdapter (JWT workspaces, codext reload-auth, rollout)"]
-  Manager --> Agy["AntigravityAdapter (keyring + mirrors, Electron snapshot, PKCE)"]
+  Manager --> Codex["CodexAdapter (JWT workspaces, daemon sync, rollout)"]
+  Manager --> Agy["AntigravityAdapter (keyring + mirrors, Desktop snapshot, PKCE)"]
   Manager --> Core["@accsw/core (AES-256-GCM Vault, koffi Win32, Registry, AutoSwitch)"]
 ```
 
@@ -263,9 +271,9 @@ npm test
 </details>
 
 <details>
-<summary>Does <code>accsw migrate</code> modify or delete my existing <code>cswap</code>, <code>codex-auth</code>, or <code>agy-auth</code> data?</summary>
+<summary>Does <code>accsw migrate</code> modify or delete my existing account stores?</summary>
 
-No. `accsw migrate` is strictly read-only on legacy stores. Run `accsw migrate --from all --dry-run` first to preview every detected account before importing into `accsw`'s encrypted vault.
+No. `accsw migrate` is strictly read-only on source directories. Run `accsw migrate --dry-run` first to preview every detected account before importing into `accsw`'s encrypted vault.
 
 </details>
 
@@ -277,10 +285,6 @@ Run `accsw doctor` to inspect CLI versions, daemon hot-reload support, and live 
 </details>
 
 ---
-
-## Acknowledgements
-
-`accsw` draws inspiration and compatibility insights from the open-source projects [`realiti4/claude-swap`](https://github.com/realiti4/claude-swap), [`Loongphy/codex-auth`](https://github.com/Loongphy/codex-auth), [`Loongphy/codext`](https://github.com/Loongphy/codext), and [`fikrilal/agy-auth`](https://github.com/fikrilal/agy-auth).
 
 ## License
 

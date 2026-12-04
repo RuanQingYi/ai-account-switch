@@ -2,7 +2,7 @@
   <img src="./assets/logo.svg" alt="AI Account Switch logo" width="88" height="88" />
   <h1>AI Account Switch (<code>accsw</code>)</h1>
   <p>
-    <strong>Một công cụ CLI, TUI và Web UI hợp nhất để quản lý và chuyển đổi tài khoản cho Claude Code, Codex/Codext và Google Antigravity.</strong>
+    <strong>Một công cụ CLI, TUI và Web UI hợp nhất để quản lý và chuyển đổi tài khoản cho Claude Code, OpenAI Codex và Google Antigravity.</strong>
   </p>
 
   <p>
@@ -23,21 +23,25 @@
 </div>
 
 <p align="center">
-  <img src="./assets/dashboard-light.png" alt="AI Account Switch Mission Control Web UI" width="880" />
+  <img src="./assets/dashboard-light.png" alt="AI Account Switch Mission Control Web UI (Light)" width="880" />
+</p>
+
+<p align="center">
+  <i>Giao diện Mission Control Web UI (v1.1.0) hiển thị quota 5H / tuần, nhãn ghế Team/Business, tên workspace, cảnh báo Health Radar và nút chuyển tài khoản tức thì.</i>
 </p>
 
 ---
 
 ## Điểm nổi bật
 
-Thay vì phải cài đặt và nhớ riêng 3 công cụ khác nhau (`cswap`, `codex-auth`/`codext`, `agy-auth`), **AI Account Switch (`accsw`)** hợp nhất toàn bộ vào một tiện ích duy nhất:
+**AI Account Switch (`accsw`)** hợp nhất toàn bộ việc quản lý tài khoản cho **Claude Code**, **OpenAI Codex** và **Google Antigravity** vào một tiện ích duy nhất:
 
 - **Một bộ lệnh thống nhất** cho cả 3 CLI (`accsw status`, `accsw switch`, `accsw rotate`, `accsw auto`, `accsw preset`, `accsw ui`).
-- **Ba giao diện tích hợp sẵn**: CLI xuất JSON (`--json`), Terminal TUI (`accsw`), và Web Dashboard (`accsw ui`).
-- **Tương thích sâu từng provider**: giữ nguyên cơ chế lockfile của Claude, hỗ trợ `codext reload-auth` + Codex Desktop App, đồng bộ keyring/file mirror + Desktop snapshot của Antigravity.
+- **Ba giao diện tích hợp sẵn**: CLI xuất JSON (`--json`), Terminal TUI (`accsw`), và Web Dashboard (`accsw ui`) hỗ trợ giao diện Sáng / Tối / Theo hệ thống.
+- **Tương thích sâu từng provider**: giữ nguyên cơ chế lockfile của Claude, điều phối reload/restart daemon của Codex + Codex Desktop App, đồng bộ keyring/file mirror + Desktop snapshot của Antigravity và phiên cô lập `accsw run`.
 - **Quản lý đa workspace & seat tier**: tự động phát hiện loại ghế (`Standard` / `Premium`) cho Claude Team/Enterprise và Codex Business, tự khám phá các Business workspace đi kèm cùng tài khoản Codex khi `login`/`add`, đồng bộ token anh em, cách ly tài khoản bị thu hồi (`quarantined` / `relogin!`) và tự phục hồi khi hợp lệ trở lại.
 - **Đăng nhập Codex cô lập & chống spam 429**: `accsw login codex` chạy trong `CODEX_HOME` tạm để tránh `codex-cli` thu hồi token của tài khoản trước đó; bộ đệm usage giữ sàn exponential backoff (`60s`–`600s` cho Claude) kể cả khi API trả `retry-after: 0`.
-- **Di chuyển dữ liệu chỉ đọc**: nhập tài khoản sẵn có từ `cswap`, `codex-auth` và `agy-auth` (hỗ trợ giải mã vault cũ) mà không làm thay đổi thư mục cũ.
+- **Nhập dữ liệu chỉ đọc**: hỗ trợ quét và nhập tài khoản từ các kho lưu trữ cục bộ sẵn có mà không làm thay đổi thư mục gốc.
 - **Bảo mật chuẩn OS**: mã hóa AES-256-GCM tại rest, master key bọc bằng Windows DPAPI (`koffi`), macOS Keychain hoặc Linux Secret Service.
 
 ---
@@ -105,9 +109,9 @@ accsw doctor
 # 1. Kiểm tra 3 CLI và live store (chỉ đọc)
 accsw doctor
 
-# 2. Nhập tài khoản có sẵn từ cswap, codex-auth, agy-auth (chỉ đọc)
-accsw migrate --from all --dry-run
-accsw migrate --from all
+# 2. Tùy chọn: nhập tài khoản sẵn có từ các kho lưu trữ cũ (chỉ đọc)
+accsw migrate --dry-run
+accsw migrate
 
 # 3. Hoặc đăng nhập cô lập / capture tài khoản đang đăng nhập của từng CLI
 accsw add claude --alias work-max
@@ -128,6 +132,16 @@ accsw preset use work
 accsw                                # Mở TUI trực tiếp trong Terminal
 accsw ui                             # Mở Mission Control Web UI trên 127.0.0.1
 ```
+
+### Giao diện Web UI (`accsw ui`)
+
+<p align="center">
+  <img src="./assets/dashboard-dark.png" alt="AI Account Switch Mission Control Web UI (Dark)" width="880" />
+</p>
+
+<p align="center">
+  <img src="./assets/dashboard-autoswitch.png" alt="AI Account Switch Auto-Switch Engine" width="880" />
+</p>
 
 ---
 

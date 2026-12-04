@@ -97,12 +97,12 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
   const program = new Command();
   program
     .name('accsw')
-    .description('AI Account Switch — unified manager for Claude Code, Codex/Codext, and Antigravity')
+    .description('AI Account Switch — unified manager for Claude Code, OpenAI Codex, and Antigravity')
     .version('1.1.0')
     .addHelpText(
       'beforeAll',
       () =>
-        `${rainbowText('✦ AI ACCOUNT SWITCH (accsw) ✦', 0, true)}  ${fg(PALETTE.muted, 'Claude Code · Codex / Codext · Antigravity')}\n${rainbowDivider(74, 0.1)}\n`,
+        `${rainbowText('✦ AI ACCOUNT SWITCH (accsw) ✦', 0, true)}  ${fg(PALETTE.muted, 'Claude Code · Codex · Antigravity')}\n${rainbowDivider(74, 0.1)}\n`,
     );
 
   const wrapAction =
@@ -983,9 +983,9 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
 
   codexCmd
     .command('app')
-    .description('Launch Codex Desktop App with CODEX_CLI_PATH bound to codext/codex')
+    .description('Launch Codex Desktop App with CODEX_CLI_PATH bound to codex')
     .option('--id <query>', 'Switch to this Codex account before launching')
-    .option('--codex-cli-path <path>', 'Explicit path to codext/codex CLI binary')
+    .option('--codex-cli-path <path>', 'Explicit path to Codex CLI binary')
     .option('--app-path <path>', 'Explicit path to Codex Desktop App binary')
     .option('--dry-run', 'Resolve binary paths without launching the Desktop App')
     .option('--json', 'Output JSON')
@@ -1189,8 +1189,8 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
 
   program
     .command('migrate')
-    .description('Read-only import from existing cswap, codex-auth, and agy-auth installations')
-    .option('--from <source>', 'cswap, codex-auth, agy-auth, or all', 'all')
+    .description('Read-only import from existing legacy local stores')
+    .option('--from <source>', 'Legacy store source or all', 'all')
     .option('--dry-run', 'Preview what would be imported without writing')
     .option('--json', 'Output machine-readable JSON')
     .action(
