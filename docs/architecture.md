@@ -5,7 +5,7 @@
 | Package | Role | Key Exports / Responsibilities |
 | :--- | :--- | :--- |
 | `@accsw/core` (`packages/core`) | Platform foundation | Paths, atomic writes + Windows `EPERM`/`EBUSY` retry, `RollingBackupStore`, lockfiles, `koffi` Win32 FFI (`DPAPI`, `CredMan`, `WinHTTP`), `EncryptedVault`, proxy-aware `HttpTransport`, Zod-validated `RegistryStore`, `UsageStore`, `AutoSwitchEngine`, `RealStoreWriteGuard` |
-| `@accsw/providers` (`packages/providers`) | CLI adapters & orchestration | `ClaudeAdapter`, `CodexAdapter`, `AntigravityAdapter`, `AccountSwitchManager`, read-only legacy migrators (`cswap`, `codex-auth`, `agy-auth`), `runDoctor` |
+| `@accsw/providers` (`packages/providers`) | CLI adapters & orchestration | `ClaudeAdapter`, `CodexAdapter`, `AntigravityAdapter`, `AccountSwitchManager`, read-only local store migrators, `runDoctor` |
 | `@accsw/server` (`packages/server`) | Localhost API & SSE | Hono server bound strictly to `127.0.0.1`, per-session 32-byte token + `HttpOnly` cookie exchange, Host/Origin DNS-rebinding & CSRF middleware, REST `/api/v1/*`, `/api/v1/events` SSE |
 | `@accsw/web` (`packages/web`) | Mission Control UI | React 19 + Vite 8 + Tailwind CSS v4 dashboard: topbar controls, health radar, active CLI summary cards, responsive `@container` account table, Workspace Presets, Auto-Switch tuner, Migrate & Doctor view, native `<dialog>` modals |
 | `@accsw/cli` (`packages/cli`) | Executable entrypoint | `accsw` (`commander`) CLI, JSON envelope emitter (`schemaVersion: 1`), shell completions (`pwsh`, `bash`, `zsh`, `fish`), zero-dependency alternate-screen ANSI TUI |
@@ -48,15 +48,16 @@ Mặc định: `%APPDATA%\accsw` trên Windows, `$XDG_CONFIG_HOME/accsw` (hoặc
 - **Refresh Consume Gate & Seat Tier (`claude/oauth.ts`)**: Gom các request refresh trùng id thành một giao dịch duy nhất; đánh dấu `quarantined: true` khi gặp `invalid_grant`; phân tách nhãn ghế `Standard` / `Premium` cho gói Team/Enterprise; giữ sàn `http-429` exponential backoff (`60s`–`600s`).
 - **Session Isolation (`claude/session.ts`)**: `accsw run claude` khởi chạy với `CLAUDE_CONFIG_DIR` riêng theo tài khoản, hỗ trợ Windows Junction chia sẻ `projects/` và mirror MCP.
 
-### Codex / Codext
+### OpenAI Codex
 - **Identity Key & Seat Tier (`codex/auth.ts`, `codex/api.ts`)**: Phân tách đa workspace cùng email bằng key `user_id::account_id` (hoặc `org::<org_id>::...` fallback) và hash rút gọn `cx_<sha256>`, đồng thời nhận diện ghế `Standard` / `Premium` cho workspace Business.
 - **Multi-Workspace Discovery & Isolated Login (`codex/api.ts`, `manager.ts`, `program.ts`)**: `accsw login codex` chạy `codex login` trong `CODEX_HOME` tạm để tránh `codex-cli` thu hồi token đang active, sau đó nạp qua `importCodexAuthRaw` và tự động khám phá các workspace trả phí liên kết qua `/backend-api/accounts/check/v4-2023-04-27`. Tự động lan truyền token cho workspace anh em, phát hiện `workspace_mismatch`, đánh dấu `quarantined` (`token_revoked`) khi lỗi `401` và tự gỡ quarantine ngay khi xác thực lại thành công.
-- **Daemon Coordination (`codex/daemon.ts`)**: Nếu phát hiện control socket `app-server-control.sock`, ưu tiên gọi `codext app-server daemon reload-auth` (hot-reload), tự fallback sang `restart` nếu được phép, hoặc báo `restart_required` cho bản `codex` upstream.
-- **Desktop App (`launchCodexApp`)**: Tìm binary Codex Desktop và inject `CODEX_HOME` + `CODEX_CLI_PATH` trỏ tới `codext`/`codex`.
+- **Daemon Coordination (`codex/daemon.ts`)**: Nếu phát hiện control socket `app-server-control.sock`, ưu tiên gửi yêu cầu `reload-auth` hot-reload, tự fallback sang `restart` nếu được phép, hoặc báo `restart_required` cho bản `codex` upstream.
+- **Desktop App (`launchCodexApp`)**: Tìm binary Codex Desktop và inject `CODEX_HOME` + `CODEX_CLI_PATH` trỏ tới `codex`.
 
 ### Antigravity
-- **Dual Mirror & Anti-Drift (`antigravity/storage.ts`)**: Ghi đồng bộ cả OS keyring (`gemini:antigravity`) và file token CLI/Desktop (`--target all|cli|desktop`). Kiểm tra SHA-256 fingerprint trong `doctor` để cảnh báo drift.
+- **Dual Mirror & Anti-Drift (`antigravity/storage.ts`)**: Ghi đồng bộ cả OS keyring (`gemini:antigravity`) và file token CLI/Desktop (`--target all|cli|desktop`). Kiểm tra SHA-256 fingerprint trong `doctor` và `getState` để cảnh báo drift.
 - **Identity & GCP PayGo (`antigravity/identity.ts`, `antigravity/storage.ts`)**: Khẳng định/gán `installation_id` và `.updaterId` riêng cho mỗi account; đồng bộ cấu hình GCP PayGo vào `settings.json` và `google_accounts.json`.
+- **Isolated Session Environment (`antigravity/index.ts`, `oauth.ts`)**: `accsw run agy` liên kết cấu hình + `brain` hội thoại theo phiên và thiết lập `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (cùng xóa các biến ghi đè keyring/đường dẫn ngoài) để buộc `agy` dùng file token cô lập.
 - **Desktop Snapshot & Guard (`antigravity/desktop.ts`)**: Kiểm tra tiến trình Antigravity đang chạy (`tasklist`/`ps`), đóng êm trước khi hoán đổi snapshot Electron theo whitelist và khởi động lại khi truyền `--relaunch`.
 
 ---

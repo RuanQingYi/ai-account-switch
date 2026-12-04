@@ -63,12 +63,12 @@ export async function runDoctor(
   checks.push({
     id: 'cli-codex',
     category: 'cli',
-    label: 'Codex CLI (codex / codext)',
+    label: 'Codex CLI',
     status: codextVer || codexVer ? 'ok' : 'missing',
     detail: codextVer
-      ? `codext: ${codextVer} (hot-reload supported)`
+      ? `${codextVer} (hot-reload supported)`
       : codexVer
-        ? `${codexVer} (restart required on switch; install @loongphy/codext for hot-reload)`
+        ? `${codexVer} (restart required on switch unless daemon reload is supported)`
         : 'Not found on PATH',
   });
   checks.push({

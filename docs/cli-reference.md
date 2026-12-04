@@ -5,7 +5,7 @@
 - Chạy `accsw` không có đối số trong TTY sẽ mở **Live TUI**; trong non-TTY (pipe/CI) sẽ chạy `accsw status`.
 - Tên provider hợp lệ (case-insensitive):
   - Claude Code: `claude`, `cc`, `claude-code`
-  - Codex / Codext: `codex`, `cx`, `codext`
+  - OpenAI Codex: `codex`, `cx`
   - Antigravity: `antigravity`, `agy`
 - `--json`: Xuất chuẩn JSON envelope:
 
@@ -98,6 +98,7 @@ Chạy engine tự động chuyển tài khoản theo ngưỡng (`threshold` / `
 ### `accsw run <provider> [account] [args...]`
 Chạy CLI của provider trong thư mục cấu hình cô lập riêng cho tài khoản (tự động nhận diện `accsw map` theo thư mục hiện tại nếu bỏ qua `[account]`).
 - `--no-share-history` *(Claude)*: Không liên kết lịch sử hội thoại mặc định.
+- *(Antigravity)* Tự động liên kết cấu hình và lịch sử hội thoại (`brain`) vào thư mục phiên cô lập, đồng thời bật `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` để đọc đúng token file của phiên đó.
 
 ### `accsw map [provider] [account] [dir]` & `accsw unmap [dir]`
 Gắn hoặc gỡ ánh xạ thư mục dự án -> tài khoản dùng cho `accsw run`. Chạy `accsw map` không đối số để liệt kê danh sách mapping.
@@ -125,7 +126,7 @@ Tiêu thụ 1 paid Codex Reset Credit trên ChatGPT backend (kèm UUID v4 `redee
 - `--json`: Xuất JSON.
 
 ### `accsw codex app`
-Khởi chạy Codex Desktop App với `CODEX_HOME` và `CODEX_CLI_PATH` trỏ tới `codext`/`codex`.
+Khởi chạy Codex Desktop App với `CODEX_HOME` và `CODEX_CLI_PATH` trỏ tới `codex`.
 - `--id <query>`: Chuyển tài khoản Codex trước khi mở App.
 - `--codex-cli-path <path>`, `--app-path <path>`, `--dry-run`, `--json`.
 
@@ -140,7 +141,7 @@ Kiểm tra trực tiếp Cloud Code Assist grouped quotas (`Gemini Models`, `Cla
 
 - `accsw export <file> [--provider <p>] [--encrypted] [--passphrase <pw>] [--cpa]` (`<file>` = `-` để xuất ra stdout)
 - `accsw import <file> [--provider <p>] [--passphrase <pw>] [--cpa] [--force]` (`<file>` = `-` để đọc từ stdin)
-- `accsw migrate [--from cswap|codex-auth|agy-auth|all] [--dry-run] [--json]`
+- `accsw migrate [--dry-run] [--json]` — Quét và nhập chỉ đọc tài khoản từ các kho lưu trữ cục bộ sẵn có.
 - `accsw config [list|get <key>|set <key> <value>|unset <key>|path] [--json]`
 - `accsw clean [--dry-run] [--json]`
 - `accsw doctor [--json]`

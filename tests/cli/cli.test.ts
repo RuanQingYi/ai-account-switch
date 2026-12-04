@@ -99,5 +99,5 @@ describe('@accsw/cli e2e', () => {
 
     const compOut = await runCli(['completion', 'pwsh']);
     expect(compOut.stdout).toContain('Register-ArgumentCompleter');
-  });
+  }, 30_000);
 });

@@ -312,7 +312,7 @@ export function App() {
                       className="text-[11px] px-2 py-0.5 rounded border"
                       style={{ borderColor: 'var(--border-hairline)', background: 'var(--bg-subtle)' }}
                     >
-                      {pid === 'claude' ? 'Hot-switch' : pid === 'codex' ? 'Codext hot / Restart' : 'CLI + Desktop'}
+                      {pid === 'claude' ? 'Hot-switch' : pid === 'codex' ? 'Daemon reload / Restart' : 'CLI + Desktop'}
                     </span>
                   </div>
 
