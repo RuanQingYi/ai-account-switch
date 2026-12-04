@@ -319,9 +319,13 @@ export async function loginViaIsolatedAgy(agyBin?: string): Promise<string> {
       HOME: tempHome,
       USERPROFILE: tempHome,
       AGY_AUTH_STORAGE: 'file',
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
     };
     delete env.DBUS_SESSION_BUS_ADDRESS;
     delete env.XDG_RUNTIME_DIR;
+    delete env.AGY_AUTH_AGY_TOKEN_FILE;
+    delete env.ANTIGRAVITY_GEMINI_DIR;
+    delete env.ANTIGRAVITY_APP_DATA_DIR;
 
     const { spawn } = await import('node:child_process');
     await new Promise<void>((resolve, reject) => {

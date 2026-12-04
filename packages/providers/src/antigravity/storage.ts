@@ -78,6 +78,8 @@ export function getAgyGoogleAccountsCachePath(): string {
 
 export function isAgyKeyringEnabled(): boolean {
   if (process.env.AGY_AUTH_STORAGE === 'file') return false;
+  const forceFile = process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE?.trim().toLowerCase();
+  if (forceFile === '1' || forceFile === 'true') return false;
   if (
     process.platform === 'linux' &&
     !process.env.DBUS_SESSION_BUS_ADDRESS &&

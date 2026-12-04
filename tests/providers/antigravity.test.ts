@@ -406,4 +406,29 @@ describe('AntigravityAdapter', () => {
     const liveToken = await fsp.readFile(path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8');
     expect(liveToken).toBe('{"live":true}');
   });
+
+  it('buildIsolatedAgyEnv forces file token storage and strips outer path/keyring overrides', async () => {
+    const { buildIsolatedAgyEnv } = await import('../../packages/providers/src/antigravity/index.js');
+    const env = buildIsolatedAgyEnv('C:\\temp\\session-home', {
+      PATH: 'C:\\Windows\\System32',
+      HOME: 'C:\\Users\\Real',
+      USERPROFILE: 'C:\\Users\\Real',
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/dbus',
+      XDG_RUNTIME_DIR: '/run/user/1000',
+      AGY_AUTH_AGY_TOKEN_FILE: 'C:\\Users\\Real\\.gemini\\antigravity-cli\\antigravity-oauth-token',
+      ANTIGRAVITY_GEMINI_DIR: 'C:\\Users\\Real\\.gemini',
+      ANTIGRAVITY_APP_DATA_DIR: 'C:\\Users\\Real\\.gemini\\antigravity-cli',
+    });
+
+    expect(env.HOME).toBe('C:\\temp\\session-home');
+    expect(env.USERPROFILE).toBe('C:\\temp\\session-home');
+    expect(env.AGY_AUTH_STORAGE).toBe('file');
+    expect(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1');
+    expect(env.PATH).toBe('C:\\Windows\\System32');
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(env.XDG_RUNTIME_DIR).toBeUndefined();
+    expect(env.AGY_AUTH_AGY_TOKEN_FILE).toBeUndefined();
+    expect(env.ANTIGRAVITY_GEMINI_DIR).toBeUndefined();
+    expect(env.ANTIGRAVITY_APP_DATA_DIR).toBeUndefined();
+  });
 });
