@@ -99,7 +99,7 @@ Verify installation on your machine (read-only):
 
 ```console
 $ accsw --version
-1.0.0
+1.1.0
 
 $ accsw doctor
 ```
@@ -117,8 +117,8 @@ When `npm install -g git+...` clones this repository, `scripts/prepare.mjs` buil
 
 | Provider | CLI Aliases | Key Capabilities Unified in `accsw` |
 | :--- | :--- | :--- |
-| **Claude Code** | `claude`, `cc`, `claude-code` | Strict 3-lock `proper-lockfile` coordination; preserves `SHARED_CREDENTIAL_KEYS` (`mcpOAuth`, `pluginSecrets`, `trustedDeviceToken`); surgical `.claude.json` (`oauthAccount` / `primaryApiKey`) patching; serialized OAuth refresh consume gate; setup-token & API key registration; isolated `CLAUDE_CONFIG_DIR` sessions (`accsw run`) with shared history junction support. |
-| **Codex / Codext** | `codex`, `cx`, `codext` | JWT multi-workspace separation (`user_id::account_id`); `OPENAI_API_KEY` support; bidirectional CPA JSON import/export; offline `rollout-*.jsonl` fallback; `codext` daemon `reload-auth` hot-reload; Codex Desktop App launcher (`accsw codex app`); 2-step guarded Reset Credit redemption with UUID v4 idempotency. |
+| **Claude Code** | `claude`, `cc`, `claude-code` | Strict 3-lock `proper-lockfile` coordination; preserves `SHARED_CREDENTIAL_KEYS` (`mcpOAuth`, `pluginSecrets`, `trustedDeviceToken`); surgical `.claude.json` (`oauthAccount` / `primaryApiKey`) patching; serialized OAuth refresh consume gate; Team/Enterprise `Standard`/`Premium` seat tier detection; `429` exponential backoff floor (`60s`–`600s`, immune to `retry-after: 0`); setup-token & API key registration; isolated `CLAUDE_CONFIG_DIR` sessions (`accsw run`) with shared history junction support. |
+| **Codex / Codext** | `codex`, `cx`, `codext` | JWT multi-workspace separation (`user_id::account_id`); Business `Standard`/`Premium` seat tier detection; automatic sibling paid workspace discovery on `login`/`add`; isolated temporary `CODEX_HOME` login (`accsw login codex`) preventing `codex-cli` from revoking active tokens; sibling token propagation, `workspace_mismatch` detection, and `401 token_revoked` quarantine with automatic recovery; `OPENAI_API_KEY` support; bidirectional CPA JSON import/export; offline `rollout-*.jsonl` fallback; `codext` daemon `reload-auth` hot-reload; Codex Desktop App launcher (`accsw codex app`); 2-step guarded Reset Credit redemption with UUID v4 idempotency. |
 | **Antigravity** | `antigravity`, `agy` | Dual OS keyring (`gemini:antigravity`) + CLI/Desktop mirrors + drift check; per-account `installation_id` & `.updaterId`; GCP PayGo `settings.json` sync; Electron Desktop whitelist snapshot/restore & `--relaunch`; PKCE OAuth with runtime binary SHA-256 discovery (`--via-agy` supported); Cloud Code Assist grouped quotas. |
 
 ---
@@ -133,9 +133,9 @@ $ accsw doctor
 $ accsw migrate --from all --dry-run
 $ accsw migrate --from all
 
-# 3. Or capture currently signed-in accounts directly
+# 3. Or sign in / capture accounts (use `accsw login codex` when adding extra Codex accounts)
 $ accsw add claude --alias work-max
-$ accsw add codex --alias corp-biz
+$ accsw login codex --alias corp-biz
 $ accsw add antigravity --alias personal
 
 # 4. Check unified status & quotas (add --offline to skip outbound API calls)
@@ -151,6 +151,8 @@ $ accsw switch agy personal --relaunch
 $ accsw          # Terminal UI (TUI)
 $ accsw ui       # Localhost Mission Control Web UI (127.0.0.1)
 ```
+
+> **Multi-account Codex tip:** Prefer `accsw login codex` instead of running `codex login` directly when adding another account. `accsw login codex` runs in an isolated temporary `CODEX_HOME`, prevents `codex-cli` from revoking the currently active refresh token, and automatically discovers linked Business workspaces.
 
 ---
 

@@ -35,6 +35,8 @@ Thay vì phải cài đặt và nhớ riêng 3 công cụ khác nhau (`cswap`, `
 - **Một bộ lệnh thống nhất** cho cả 3 CLI (`accsw status`, `accsw switch`, `accsw rotate`, `accsw auto`, `accsw preset`, `accsw ui`).
 - **Ba giao diện tích hợp sẵn**: CLI xuất JSON (`--json`), Terminal TUI (`accsw`), và Web Dashboard (`accsw ui`).
 - **Tương thích sâu từng provider**: giữ nguyên cơ chế lockfile của Claude, hỗ trợ `codext reload-auth` + Codex Desktop App, đồng bộ keyring/file mirror + Desktop snapshot của Antigravity.
+- **Quản lý đa workspace & seat tier**: tự động phát hiện loại ghế (`Standard` / `Premium`) cho Claude Team/Enterprise và Codex Business, tự khám phá các Business workspace đi kèm cùng tài khoản Codex khi `login`/`add`, đồng bộ token anh em, cách ly tài khoản bị thu hồi (`quarantined` / `relogin!`) và tự phục hồi khi hợp lệ trở lại.
+- **Đăng nhập Codex cô lập & chống spam 429**: `accsw login codex` chạy trong `CODEX_HOME` tạm để tránh `codex-cli` thu hồi token của tài khoản trước đó; bộ đệm usage giữ sàn exponential backoff (`60s`–`600s` cho Claude) kể cả khi API trả `retry-after: 0`.
 - **Di chuyển dữ liệu chỉ đọc**: nhập tài khoản sẵn có từ `cswap`, `codex-auth` và `agy-auth` (hỗ trợ giải mã vault cũ) mà không làm thay đổi thư mục cũ.
 - **Bảo mật chuẩn OS**: mã hóa AES-256-GCM tại rest, master key bọc bằng Windows DPAPI (`koffi`), macOS Keychain hoặc Linux Secret Service.
 
@@ -107,9 +109,9 @@ accsw doctor
 accsw migrate --from all --dry-run
 accsw migrate --from all
 
-# 3. Hoặc capture tài khoản đang đăng nhập của từng CLI
+# 3. Hoặc đăng nhập cô lập / capture tài khoản đang đăng nhập của từng CLI
 accsw add claude --alias work-max
-accsw add codex --alias corp-biz
+accsw login codex --alias corp-biz     # Cô lập CODEX_HOME, tránh revoke token tài khoản trước
 accsw add antigravity --alias personal
 
 # 4. Xem quota & chuyển đổi tài khoản

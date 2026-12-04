@@ -45,11 +45,12 @@ Mặc định: `%APPDATA%\accsw` trên Windows, `$XDG_CONFIG_HOME/accsw` (hoặc
 ### Claude Code
 - **3-Lock Protocol (`claude/locks.ts`)**: Đồng bộ khóa trên `registry.json`, `.credentials.json`, và `.claude.json` với `proper-lockfile` (`stale: 10s`, retry jitter).
 - **Surgical Patching (`claude/credentials.ts`)**: Khi ghi `.credentials.json`, giữ nguyên `SHARED_CREDENTIAL_KEYS` (`mcpOAuth`, `pluginSecrets`, `trustedDeviceToken`, `customApiKeyResponses`, v.v.) từ live store nếu target payload thiếu; trên `.claude.json` chỉ cập nhật `oauthAccount` / `primaryApiKey`, không phá hủy `numStartups`, lịch sử project, hoặc config khác.
-- **Refresh Consume Gate (`claude/oauth.ts`)**: Gom các request refresh trùng id thành một giao dịch duy nhất; đánh dấu `quarantined: true` khi gặp `invalid_grant`.
+- **Refresh Consume Gate & Seat Tier (`claude/oauth.ts`)**: Gom các request refresh trùng id thành một giao dịch duy nhất; đánh dấu `quarantined: true` khi gặp `invalid_grant`; phân tách nhãn ghế `Standard` / `Premium` cho gói Team/Enterprise; giữ sàn `http-429` exponential backoff (`60s`–`600s`).
 - **Session Isolation (`claude/session.ts`)**: `accsw run claude` khởi chạy với `CLAUDE_CONFIG_DIR` riêng theo tài khoản, hỗ trợ Windows Junction chia sẻ `projects/` và mirror MCP.
 
 ### Codex / Codext
-- **Identity Key (`codex/auth.ts`)**: Phân tách đa workspace cùng email bằng key `user_id::account_id` (hoặc `org::<org_id>::...` fallback) và hash rút gọn `cx_<sha256>`.
+- **Identity Key & Seat Tier (`codex/auth.ts`, `codex/api.ts`)**: Phân tách đa workspace cùng email bằng key `user_id::account_id` (hoặc `org::<org_id>::...` fallback) và hash rút gọn `cx_<sha256>`, đồng thời nhận diện ghế `Standard` / `Premium` cho workspace Business.
+- **Multi-Workspace Discovery & Isolated Login (`codex/api.ts`, `manager.ts`, `program.ts`)**: `accsw login codex` chạy `codex login` trong `CODEX_HOME` tạm để tránh `codex-cli` thu hồi token đang active, sau đó nạp qua `importCodexAuthRaw` và tự động khám phá các workspace trả phí liên kết qua `/backend-api/accounts/check/v4-2023-04-27`. Tự động lan truyền token cho workspace anh em, phát hiện `workspace_mismatch`, đánh dấu `quarantined` (`token_revoked`) khi lỗi `401` và tự gỡ quarantine ngay khi xác thực lại thành công.
 - **Daemon Coordination (`codex/daemon.ts`)**: Nếu phát hiện control socket `app-server-control.sock`, ưu tiên gọi `codext app-server daemon reload-auth` (hot-reload), tự fallback sang `restart` nếu được phép, hoặc báo `restart_required` cho bản `codex` upstream.
 - **Desktop App (`launchCodexApp`)**: Tìm binary Codex Desktop và inject `CODEX_HOME` + `CODEX_CLI_PATH` trỏ tới `codext`/`codex`.
 
@@ -62,7 +63,7 @@ Mặc định: `%APPDATA%\accsw` trên Windows, `$XDG_CONFIG_HOME/accsw` (hoặc
 
 ## 4. Usage Cache, Pace & Auto-Switch Engine
 
-- **Per-provider TTL & 429 Backoff (`usage-store.ts`)**: Tôn trọng `Retry-After` / HTTP 429 exponential backoff và giữ lại `lastGoodUsage` với cờ `stale: true`. Tính toán weekly pace (`expectedPct`, `aheadOfPace`).
+- **Per-provider TTL & 429 Backoff (`usage-store.ts`)**: Tôn trọng `Retry-After` kết hợp sàn exponential backoff `Math.max(expBackoffMs, retryAfterMs)` (`60s`–`600s` cho Claude, không bị `retry-after: 0` vô hiệu hóa) và giữ lại `lastGoodUsage` với cờ `stale: true`. Tính toán weekly pace (`expectedPct`, `aheadOfPace`).
 - **Auto-Switch Strategies (`auto-switch.ts`)**:
   - `best`: Điểm tổng hợp từ remaining quota + priority tier + weekly pace.
   - `weekly-first`: Ưu tiên tài khoản có weekly headroom cao nhất.

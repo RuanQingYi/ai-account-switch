@@ -36,7 +36,7 @@ Hiển thị tài khoản đang hoạt động và quota 5H / Weekly cho cả 3 
 - `--json`: Xuất JSON.
 
 ### `accsw list [provider]` (alias: `ls`)
-Liệt kê danh sách tài khoản được quản lý.
+Liệt kê danh sách tài khoản được quản lý, kèm badge plan / `seatTier` (`Standard`, `Premium`) và cột `INFO` (`Fable %`, `+n reset`, `relogin!` khi tài khoản bị `quarantined`, hoặc `err:*` khi fetch lỗi).
 - `--all`: Hiển thị thêm các nhóm quota chi tiết (như Antigravity grouped models).
 - `--active`: Chỉ hiện tài khoản đang active.
 - `--offline`, `--skip-api`: Không gọi API ra ngoài.
@@ -55,7 +55,7 @@ Chuyển đổi tài khoản active cho provider.
 - `--json`: Xuất JSON.
 
 ### `accsw add <provider>`
-Capture tài khoản hiện đang đăng nhập trong live store của CLI.
+Capture tài khoản hiện đang đăng nhập trong live store của CLI (với Codex, tự động phát hiện thêm các workspace Business trả phí đi kèm nếu có).
 - `--alias <alias>`: Gán alias ngắn gọn.
 - `--email <email>`: Ghi đè nhãn email hiển thị.
 - `--gcp`, `--project <id>`, `--region <global|us|eu>` *(Antigravity)*: Đánh dấu tài khoản Google Cloud PayGo.
@@ -63,7 +63,7 @@ Capture tài khoản hiện đang đăng nhập trong live store của CLI.
 - `--json`: Xuất JSON.
 
 ### `accsw login <provider>`
-Đăng nhập tài khoản mới và tự động lưu vào vault `accsw`.
+Đăng nhập tài khoản mới và tự động lưu vào vault `accsw`. Với Codex, luôn ưu tiên dùng `accsw login codex` thay cho `codex login` trực tiếp: `accsw` chạy trong một `CODEX_HOME` tạm cô lập (`cli_auth_credentials_store="file"`), nạp vào vault và tự động khám phá các workspace Business đi kèm mà không làm `codex-cli` thu hồi token đang dùng ở `~/.codex/auth.json`.
 - `--alias <alias>`: Gán alias sau khi đăng nhập.
 - `--device-auth` *(Codex)*: Dùng luồng `codex login --device-auth`.
 - `--gcp`, `--project <id>`, `--region <region>`, `--via-agy`, `--no-browser` *(Antigravity)*: Tùy chọn OAuth PKCE hoặc chạy `agy auth login` cô lập.
