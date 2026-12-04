@@ -446,18 +446,13 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
 
           // Antigravity
           if (opts.viaAgy) {
-            const res = await manager.registry.mutate(async (reg) => {
-              const built = await manager.antigravity.loginViaAgyBinary({
-                slot: manager.registry.nextSlot(reg, 'antigravity'),
-                alias: opts.alias,
-                gcpProject: opts.gcp ? opts.project : undefined,
-                gcpRegion: opts.gcp ? opts.region : undefined,
-              });
-              const saved = manager.registry.upsertAccount(reg, built.account);
-              manager.registry.setActiveAccount(reg, 'antigravity', saved.id);
-              await manager.vault.saveSecret('antigravity', saved.id, built.payloadSerialized);
-              return saved;
+            const built = await manager.antigravity.loginViaAgyBinary({
+              slot: 1,
+              alias: opts.alias,
+              gcpProject: opts.gcp ? opts.project : undefined,
+              gcpRegion: opts.gcp ? opts.region : undefined,
             });
+            const res = await manager.commitAntigravityAccount(built);
             if (opts.json) emitJsonSuccess('login', { account: res });
             else process.stdout.write(`Logged in via agy: ${res.email}\n`);
             return;
@@ -470,18 +465,13 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
             openBrowserUrl(session.url);
           }
           const codeInput = await promptLine('Paste authorization code or callback URL: ');
-          const saved = await manager.registry.mutate(async (reg) => {
-            const built = await session.completeWithCode(codeInput, {
-              slot: manager.registry.nextSlot(reg, 'antigravity'),
-              alias: opts.alias,
-              projectId: opts.gcp ? opts.project : undefined,
-              region: opts.gcp ? opts.region : undefined,
-            });
-            const acc = manager.registry.upsertAccount(reg, built.account);
-            manager.registry.setActiveAccount(reg, 'antigravity', acc.id);
-            await manager.vault.saveSecret('antigravity', acc.id, built.payloadSerialized);
-            return acc;
+          const built = await session.completeWithCode(codeInput, {
+            slot: 1,
+            alias: opts.alias,
+            projectId: opts.gcp ? opts.project : undefined,
+            region: opts.gcp ? opts.region : undefined,
           });
+          const saved = await manager.commitAntigravityAccount(built);
           if (opts.json) emitJsonSuccess('login', { account: saved });
           else process.stdout.write(`Logged in Antigravity account: ${saved.email}\n`);
         },

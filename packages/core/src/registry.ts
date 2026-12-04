@@ -291,6 +291,8 @@ export class RegistryStore {
         alias: account.alias ?? existing.alias,
         aliasManual: account.alias !== undefined ? account.aliasManual : existing.aliasManual,
         disabled: account.disabled ?? existing.disabled,
+        plan: account.plan ?? existing.plan,
+        externalIds: { ...existing.externalIds, ...account.externalIds },
         thresholdPct: account.thresholdPct ?? existing.thresholdPct,
         weeklyThresholdPct: account.weeklyThresholdPct ?? existing.weeklyThresholdPct,
         priorityTier: account.priorityTier ?? existing.priorityTier,

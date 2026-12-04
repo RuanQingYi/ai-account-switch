@@ -55,6 +55,28 @@ export interface AgyDriftInfo {
   expectedEmail?: string;
 }
 
+export function findMatchingAntigravityAccount(
+  existing: AccountRecord[],
+  incoming: Pick<AccountRecord, 'id' | 'email' | 'authMethod' | 'externalIds'>,
+): AccountRecord | undefined {
+  const agyAccounts = existing.filter((a) => a.provider === 'antigravity');
+  const byId = agyAccounts.find((a) => a.id === incoming.id);
+  if (byId) return byId;
+
+  const incomingProject = (incoming.externalIds.projectId ?? '').trim();
+  const incomingSub = incoming.externalIds.sub?.trim();
+  const incomingEmail = incoming.email.trim().toLowerCase();
+  const hasRealEmail = Boolean(incomingEmail) && !incomingEmail.endsWith('@google.local');
+
+  return agyAccounts.find((a) => {
+    if (a.authMethod !== incoming.authMethod) return false;
+    if ((a.externalIds.projectId ?? '').trim() !== incomingProject) return false;
+    if (incomingSub && a.externalIds.sub?.trim() === incomingSub) return true;
+    if (hasRealEmail && a.email.trim().toLowerCase() === incomingEmail) return true;
+    return false;
+  });
+}
+
 export class AntigravityAdapter implements ProviderAdapter {
   public readonly id = 'antigravity' as const;
   public readonly displayName = 'Antigravity';
@@ -117,7 +139,7 @@ export class AntigravityAdapter implements ProviderAdapter {
   }
 
   async captureCurrentAccount(
-    opts: CaptureOptions & { knownAccountIds?: string[] },
+    opts: CaptureOptions & { knownAccountIds?: string[]; existingAccounts?: AccountRecord[] },
   ): Promise<{ account: AccountRecord; payloadSerialized: string }> {
     const live = await readLiveAgyCredential(this.osSecurity);
     const parsed =
@@ -128,13 +150,27 @@ export class AntigravityAdapter implements ProviderAdapter {
           })
         : live.parsed;
 
+    const incomingEmail = (opts.emailOverride || parsed.email || '').trim().toLowerCase();
+    const incomingExternalIds: AccountRecord['externalIds'] = {
+      ...(parsed.sub ? { sub: parsed.sub } : {}),
+      ...(parsed.projectId ? { projectId: parsed.projectId } : {}),
+      ...(parsed.region ? { region: parsed.region } : {}),
+    };
+    const matched = findMatchingAntigravityAccount(opts.existingAccounts ?? [], {
+      id: parsed.accountId,
+      email: incomingEmail,
+      authMethod: parsed.authMethod,
+      externalIds: incomingExternalIds,
+    });
+    const canonicalId = matched?.id ?? parsed.accountId;
+
     const target = opts.target ?? 'all';
     const knownIds = opts.knownAccountIds ?? [];
 
     if (target !== 'desktop') {
       await claimOrMintAccountUuid(
         this.home,
-        parsed.accountId,
+        canonicalId,
         'cli-install',
         getAgyCliInstallationIdPath(),
         knownIds,
@@ -145,10 +181,10 @@ export class AntigravityAdapter implements ProviderAdapter {
     if (target !== 'cli' && fs.existsSync(getAgyDesktopConfigDir())) {
       const desktopEmail = await readDesktopLastLoginEmail();
       if (!desktopEmail || !parsed.email || desktopEmail === parsed.email) {
-        hasDesktop = await snapshotAgyDesktopProfile(this.home, parsed.accountId);
+        hasDesktop = await snapshotAgyDesktopProfile(this.home, canonicalId);
         await claimOrMintAccountUuid(
           this.home,
-          parsed.accountId,
+          canonicalId,
           'desktop-updater',
           path.join(getAgyDesktopConfigDir(), '.updaterId'),
           knownIds,
@@ -163,17 +199,13 @@ export class AntigravityAdapter implements ProviderAdapter {
 
     const manualAlias = opts.alias?.trim() || undefined;
     const account: AccountRecord = {
-      id: parsed.accountId,
+      id: canonicalId,
       provider: 'antigravity',
       slot: opts.slot,
-      email: (opts.emailOverride || parsed.email || `${parsed.accountId}@google.local`).toLowerCase(),
+      email: incomingEmail || `${canonicalId}@google.local`,
       ...(manualAlias ? { alias: manualAlias, aliasManual: true } : {}),
       authMethod: parsed.authMethod,
-      externalIds: {
-        ...(parsed.sub ? { sub: parsed.sub } : {}),
-        ...(parsed.projectId ? { projectId: parsed.projectId } : {}),
-        ...(parsed.region ? { region: parsed.region } : {}),
-      },
+      externalIds: incomingExternalIds,
       plan: parsed.authMethod === 'gcp' ? 'GCP PayGo' : undefined,
       loginExpiresAt: parsed.tokenFile.token.expiry,
       addedAt: new Date().toISOString(),
@@ -488,12 +520,13 @@ export async function prepareAgySessionDir(opts: {
   await ensurePrivateDir(cliDir);
   await atomicWriteFile(path.join(cliDir, 'antigravity-oauth-token'), `${opts.payloadSerialized}\n`, 0o600);
 
-  // Preserve global rules/skills/plugins and conversation brain while keeping the oauth token strictly isolated.
+  // Preserve global rules/skills/plugins, conversation brain, and conversation DBs while keeping the oauth token strictly isolated.
   const sourceHome = opts.realHome ?? os.homedir();
   const linkType = process.platform === 'win32' ? 'junction' : 'dir';
   const pairs: ReadonlyArray<readonly [string, string]> = [
     [path.join(sourceHome, '.gemini', 'config'), path.join(geminiDir, 'config')],
     [path.join(sourceHome, '.gemini', 'antigravity-cli', 'brain'), path.join(cliDir, 'brain')],
+    [path.join(sourceHome, '.gemini', 'antigravity-cli', 'conversations'), path.join(cliDir, 'conversations')],
   ];
   for (const [src, dst] of pairs) {
     if (path.resolve(src) !== path.resolve(dst) && fs.existsSync(src) && !fs.existsSync(dst)) {

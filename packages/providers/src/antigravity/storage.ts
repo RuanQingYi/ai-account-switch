@@ -152,10 +152,11 @@ export function parseAgyCredential(rawSecret: string, gcpOverrides?: { projectId
   const fpSeed = refresh || access || normalized;
   const fingerprint = crypto.createHash('sha256').update(fpSeed).digest('hex');
 
+  const identityBase = sub || email || fingerprint;
   const identitySeed =
     authMethod === 'gcp' && projectId
-      ? `${sub || fingerprint}:gcp:${projectId}`
-      : sub || fingerprint;
+      ? `${identityBase}:gcp:${projectId}`
+      : identityBase;
   const accountId = `acct_${crypto.createHash('sha256').update(identitySeed).digest('hex').slice(0, 10)}`;
 
   let accessTokenExpired = false;
