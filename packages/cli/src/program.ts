@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import {
@@ -8,6 +9,7 @@ import {
   AccswError,
   type ProviderId,
   type SwitchStrategy,
+  displayAlias,
   normalizeProviderId,
 } from '@accsw/core';
 import {
@@ -223,6 +225,19 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
                 showAllGroups: Boolean(opts.all),
               }),
             );
+            if (pState.liveDrift) {
+              const driftAlert = state.alerts.find((a) => a.id === 'agy-drift');
+              const detail =
+                driftAlert?.detail ??
+                `Active account ${pState.liveDrift.expectedEmail ?? pState.liveDrift.expectedAccountId ?? ''} does not match live ${pState.liveDrift.source ?? 'keyring'} (${pState.liveDrift.liveEmail ?? pState.liveDrift.liveAccountId ?? 'unknown'}).`;
+              parts.push(
+                renderInfoBox(
+                  `${GLYPHS.warn} ${driftAlert?.title ?? 'LIVE DRIFT WARNING'}`,
+                  [fg(PALETTE.warn, detail)],
+                  { provider: pid },
+                ),
+              );
+            }
           }
           process.stdout.write(`${parts.join('\n\n')}\n`);
         },
@@ -275,6 +290,33 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
       ),
     );
 
+  async function renderCapturedAccountBox(provider: ProviderId, acc: Awaited<ReturnType<typeof manager.captureCurrentAccount>>): Promise<string> {
+    const theme = PROVIDER_THEME[provider];
+    const infoLines = [
+      `${pill('ADDED', PALETTE.ok, [8, 22, 16])} ${gradientText(provider.toUpperCase(), theme.accent, theme.secondary, true)} ${fg(PALETTE.muted, GLYPHS.arrow)} ${fg(PALETTE.text, acc.email, { bold: true })}`,
+      `${fg(PALETTE.muted, 'ID:')} ${fg(PALETTE.cyan, acc.id)}  ${fg(PALETTE.dim, GLYPHS.sep)}  ${fg(PALETTE.muted, 'Plan:')} ${fg(PALETTE.gold, acc.plan ?? '-')}`,
+    ];
+    if (provider === 'codex' && acc.externalIds.chatgptUserId) {
+      const reg = await manager.registry.load();
+      const siblings = reg.accounts.filter(
+        (a) =>
+          a.provider === 'codex' &&
+          a.id !== acc.id &&
+          a.externalIds.chatgptUserId === acc.externalIds.chatgptUserId,
+      );
+      if (siblings.length > 0) {
+        const wsList = siblings
+          .map((s) => {
+            const planText = [s.plan ?? '-', s.seatTier].filter(Boolean).join(' ');
+            return `${s.displayName || s.id} (${planText})`;
+          })
+          .join(', ');
+        infoLines.push(`${fg(PALETTE.muted, 'Workspaces:')} ${fg(PALETTE.text, wsList)}`);
+      }
+    }
+    return renderInfoBox('ACCOUNT CAPTURED', infoLines, { provider });
+  }
+
   program
     .command('add <provider>')
     .description('Capture currently signed-in account for a provider')
@@ -314,19 +356,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
             { enabled: !opts.json },
           );
           if (opts.json) emitJsonSuccess('add', { account: acc });
-          else {
-            const theme = PROVIDER_THEME[provider];
-            process.stdout.write(
-              `${renderInfoBox(
-                'ACCOUNT CAPTURED',
-                [
-                  `${pill('ADDED', PALETTE.ok, [8, 22, 16])} ${gradientText(provider.toUpperCase(), theme.accent, theme.secondary, true)} ${fg(PALETTE.muted, GLYPHS.arrow)} ${fg(PALETTE.text, acc.email, { bold: true })}`,
-                  `${fg(PALETTE.muted, 'ID:')} ${fg(PALETTE.cyan, acc.id)}  ${fg(PALETTE.dim, GLYPHS.sep)}  ${fg(PALETTE.muted, 'Plan:')} ${fg(PALETTE.gold, acc.plan ?? '-')}`,
-                ],
-                { provider },
-              )}\n`,
-            );
-          }
+          else process.stdout.write(`${await renderCapturedAccountBox(provider, acc)}\n`);
         },
       ),
     );
@@ -374,17 +404,43 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           }
 
           if (provider === 'codex') {
-            const args = opts.deviceAuth ? ['login', '--device-auth'] : ['login'];
-            await new Promise<void>((resolve, reject) => {
-              const child = spawn('codex', args, { stdio: 'inherit' });
-              child.on('error', reject);
-              child.on('close', (code) =>
-                code === 0 ? resolve() : reject(new AccswError('oauth_error', `codex exited ${code}`)),
-              );
-            });
-            const acc = await manager.captureCurrentAccount('codex', { alias: opts.alias });
-            if (opts.json) emitJsonSuccess('login', { account: acc });
-            else process.stdout.write(`Logged in & captured Codex account: ${acc.email}\n`);
+            // Isolate `codex login` in an empty temporary CODEX_HOME so codex.exe does not revoke the active ~/.codex/auth.json token.
+            const tempCodexHome = await fsp.mkdtemp(path.join(os.tmpdir(), 'accsw-codex-login-'));
+            try {
+              const args = [
+                'login',
+                '-c',
+                'cli_auth_credentials_store="file"',
+                ...(opts.deviceAuth ? ['--device-auth'] : []),
+              ];
+              await new Promise<void>((resolve, reject) => {
+                const child = spawn('codex', args, {
+                  stdio: 'inherit',
+                  env: { ...process.env, CODEX_HOME: tempCodexHome },
+                });
+                child.on('error', reject);
+                child.on('close', (code) =>
+                  code === 0 ? resolve() : reject(new AccswError('oauth_error', `codex exited ${code}`)),
+                );
+              });
+
+              const tempAuthPath = path.join(tempCodexHome, 'auth.json');
+              const raw = await fsp.readFile(tempAuthPath, 'utf8').catch(() => null);
+              if (!raw) {
+                throw new AccswError(
+                  'credential_not_found',
+                  'Codex login completed, but no auth.json was written to temporary CODEX_HOME.',
+                );
+              }
+              const acc = await manager.importCodexAuthRaw(raw, {
+                alias: opts.alias,
+                activateLive: true,
+              });
+              if (opts.json) emitJsonSuccess('login', { account: acc });
+              else process.stdout.write(`${await renderCapturedAccountBox('codex', acc)}\n`);
+            } finally {
+              await fsp.rm(tempCodexHome, { recursive: true, force: true }).catch(() => {});
+            }
             return;
           }
 
@@ -772,7 +828,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
   aliasCmd.command('list').action(
     wrapAction('alias list', async () => {
       const reg = await manager.registry.load();
-      const aliased = reg.accounts.filter((a) => a.alias);
+      const aliased = reg.accounts.filter((a) => Boolean(displayAlias(a)));
       if (aliased.length === 0) {
         process.stdout.write(`${renderInfoBox('ACCOUNT ALIASES', [fg(PALETTE.muted, 'No aliases configured.')])}\n`);
         return;
@@ -781,7 +837,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
         ['PROVIDER', 'ALIAS', 'EMAIL', 'ID'],
         aliased.map((acc) => [
           fg(PROVIDER_THEME[acc.provider].accent, acc.provider, { bold: true }),
-          fg(PALETTE.gold, acc.alias!, { bold: true }),
+          fg(PALETTE.gold, displayAlias(acc)!, { bold: true }),
           fg(PALETTE.text, acc.email),
           fg(PALETTE.dim, acc.id),
         ]),
@@ -1015,7 +1071,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
                 out.push({
                   accountId: acc.id,
                   email: acc.email,
-                  alias: acc.alias,
+                  alias: displayAlias(acc),
                   active: acc.id === activeId,
                   error: 'missing_secret',
                 });
@@ -1027,7 +1083,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
                 out.push({
                   accountId: acc.id,
                   email: acc.email,
-                  alias: acc.alias,
+                  alias: displayAlias(acc),
                   active: acc.id === activeId,
                   usage: snap,
                 });
@@ -1036,7 +1092,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
                 out.push({
                   accountId: acc.id,
                   email: acc.email,
-                  alias: acc.alias,
+                  alias: displayAlias(acc),
                   active: acc.id === activeId,
                   error: err instanceof Error ? err.message : String(err),
                 });

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
+import path from 'node:path';
 import {
   ALL_PROVIDERS,
   AccswError,
@@ -20,13 +21,25 @@ import {
   type UsageSnapshot,
   UsageStore,
   accountDisplayLabel,
+  atomicWriteFile,
   createOsSecurityBackend,
   evaluateAutoSwitch,
   getAccswHome,
   selectManualSwitchTarget,
+  withFileLock,
 } from '@accsw/core';
 import { AntigravityAdapter } from './antigravity/index.js';
 import { ClaudeAdapter } from './claude/index.js';
+import {
+  codexAccountIdFromRecordKey,
+  getCodexAuthPath,
+  getCodexHome,
+  isCodexBusinessPinnedToken,
+  parseCodexAuthJson,
+  retargetCodexAuthWorkspace,
+} from './codex/auth.js';
+import { fetchCodexPaidWorkspaces, fetchCodexWorkspaceSeatTier } from './codex/api.js';
+import { coordinateCodexDaemon } from './codex/daemon.js';
 import { CodexAdapter } from './codex/index.js';
 import type { CaptureOptions, ProviderAdapter, SwitchOptions } from './index-types.js';
 import { type DoctorReport, runDoctor } from './migrate/doctor.js';
@@ -48,12 +61,22 @@ export interface HealthAlert {
   detail: string;
 }
 
+export interface LiveDriftInfo {
+  kind: 'storage_mismatch' | 'account_mismatch' | 'missing_live';
+  source?: 'keyring' | 'file';
+  expectedAccountId?: string;
+  expectedEmail?: string;
+  liveAccountId?: string;
+  liveEmail?: string;
+}
+
 export interface ProviderOverview {
   provider: ProviderId;
   displayName: string;
   activeAccountId?: string;
   previousAccountId?: string;
   accounts: AccountWithUsage[];
+  liveDrift?: LiveDriftInfo;
 }
 
 export interface SystemStateSnapshot {
@@ -100,7 +123,7 @@ export class AccountSwitchManager {
   }
 
   public async getState(opts?: { refresh?: boolean; forceRefresh?: boolean; offline?: boolean; provider?: ProviderId }): Promise<SystemStateSnapshot> {
-    const reg = await this.registry.load();
+    let reg = await this.registry.load();
     const offline = opts?.offline ?? reg.settings.offlineMode;
     const targetProviders = opts?.provider ? [opts.provider] : ALL_PROVIDERS;
 
@@ -108,6 +131,7 @@ export class AccountSwitchManager {
       await Promise.all(
         targetProviders.map((pid) => this.refreshProviderUsage(pid, reg, { force: opts.forceRefresh, offline })),
       );
+      reg = await this.registry.load();
     }
 
     const providers = {} as Record<ProviderId, ProviderOverview>;
@@ -138,15 +162,43 @@ export class AccountSwitchManager {
       };
     }
 
-    // Check Antigravity keyring/file drift
-    const drift = await this.antigravity.checkDrift();
+    // Check Antigravity live credential vs registry and keyring/file drift
+    const activeAgyAccount = providers.antigravity.accounts.find((r) => r.active)?.account;
+    const drift = await this.antigravity.checkDrift(activeAgyAccount);
     if (drift.driftDetected) {
+      const kind = drift.kind ?? 'storage_mismatch';
+      providers.antigravity.liveDrift = {
+        kind,
+        ...(drift.source ? { source: drift.source } : {}),
+        ...(drift.expectedAccountId ? { expectedAccountId: drift.expectedAccountId } : {}),
+        ...(drift.expectedEmail ? { expectedEmail: drift.expectedEmail } : {}),
+        ...(drift.liveAccountId ? { liveAccountId: drift.liveAccountId } : {}),
+        ...(drift.liveEmail ? { liveEmail: drift.liveEmail } : {}),
+      };
+      const expectedRef = drift.expectedEmail ?? drift.expectedAccountId ?? 'active account';
+      const liveRef = drift.liveEmail ?? drift.liveAccountId ?? 'unknown';
+      const alertInfo =
+        kind === 'account_mismatch'
+          ? {
+              title: 'Antigravity Live Keyring Drift',
+              detail: `Active account in accsw is ${expectedRef}, but live ${drift.source ?? 'keyring'} holds ${liveRef}. Run \`accsw switch agy ${expectedRef} --target cli\` to resync.`,
+            }
+          : kind === 'missing_live'
+            ? {
+                title: 'Antigravity Live Credential Missing',
+                detail: `Active account in accsw is ${expectedRef}, but no live Antigravity credential was found. Run \`accsw switch agy ${expectedRef} --target cli\` to resync.`,
+              }
+            : {
+                title: 'Antigravity Keyring/File Drift',
+                detail: 'OS keyring and fallback token file hold different accounts. Run switch to resynchronize.',
+              };
       alerts.push({
         id: 'agy-drift',
         severity: 'warn',
         provider: 'antigravity',
-        title: 'Antigravity Keyring/File Drift',
-        detail: 'OS keyring and fallback token file hold different accounts. Run switch to resynchronize.',
+        ...(activeAgyAccount ? { accountId: activeAgyAccount.id } : {}),
+        title: alertInfo.title,
+        detail: alertInfo.detail,
       });
     }
 
@@ -217,6 +269,193 @@ export class AccountSwitchManager {
     }
   }
 
+  private findCodexPersonalSibling(reg: RegistryData, target: AccountRecord): AccountRecord | undefined {
+    const userId = target.externalIds.chatgptUserId;
+    const targetAcctId = target.externalIds.chatgptAccountId;
+    if (
+      target.provider !== 'codex' ||
+      target.authMethod !== 'chatgpt' ||
+      target.plan !== 'Business' ||
+      !userId ||
+      !targetAcctId
+    ) {
+      return undefined;
+    }
+    return reg.accounts.find(
+      (a) =>
+        a.provider === 'codex' &&
+        a.authMethod === 'chatgpt' &&
+        a.id !== target.id &&
+        !a.quarantined &&
+        a.plan !== 'Business' &&
+        a.externalIds.chatgptUserId === userId &&
+        Boolean(a.externalIds.chatgptAccountId) &&
+        a.externalIds.chatgptAccountId !== targetAcctId,
+    );
+  }
+
+  private async loadRetargetedCodexSiblingPayload(
+    reg: RegistryData,
+    target: AccountRecord,
+  ): Promise<string | null> {
+    const sibling = this.findCodexPersonalSibling(reg, target);
+    const targetAcctId = target.externalIds.chatgptAccountId;
+    if (!sibling || !targetAcctId) return null;
+    const sibRaw = await this.vault.loadSecret('codex', sibling.id);
+    if (!sibRaw) return null;
+    try {
+      const parsed = parseCodexAuthJson(sibRaw);
+      if (parsed.authMode !== 'chatgpt' || isCodexBusinessPinnedToken(parsed)) return null;
+      return retargetCodexAuthWorkspace(sibRaw, targetAcctId);
+    } catch {
+      return null;
+    }
+  }
+
+  private async propagateCodexTokenToSiblings(
+    reg: RegistryData,
+    sourceAccount: AccountRecord,
+    sourcePayloadSerialized: string,
+    draftToMutate?: RegistryData,
+  ): Promise<void> {
+    const userId = sourceAccount.externalIds.chatgptUserId;
+    if (sourceAccount.provider !== 'codex' || sourceAccount.authMethod !== 'chatgpt' || !userId) {
+      return;
+    }
+    let parsed;
+    try {
+      parsed = parseCodexAuthJson(sourcePayloadSerialized);
+    } catch {
+      return;
+    }
+    if (parsed.authMode !== 'chatgpt' || isCodexBusinessPinnedToken(parsed)) {
+      return;
+    }
+
+    const siblings = reg.accounts.filter(
+      (a) =>
+        a.provider === 'codex' &&
+        a.authMethod === 'chatgpt' &&
+        a.id !== sourceAccount.id &&
+        a.externalIds.chatgptUserId === userId &&
+        Boolean(a.externalIds.chatgptAccountId) &&
+        a.externalIds.chatgptAccountId !== sourceAccount.externalIds.chatgptAccountId,
+    );
+    if (siblings.length === 0) return;
+
+    const updatedIds: string[] = [];
+    for (const sib of siblings) {
+      const targetAcctId = sib.externalIds.chatgptAccountId!;
+      const retargeted = retargetCodexAuthWorkspace(sourcePayloadSerialized, targetAcctId);
+      await this.vault.saveSecret('codex', sib.id, retargeted);
+      await this.usageStore.clearError('codex', sib.id);
+      updatedIds.push(sib.id);
+    }
+
+    if (draftToMutate) {
+      for (const acc of draftToMutate.accounts) {
+        if (acc.provider === 'codex' && updatedIds.includes(acc.id)) {
+          acc.quarantined = false;
+          delete acc.quarantineReason;
+        }
+      }
+      return;
+    }
+
+    await this.registry.mutate((draft) => {
+      for (const acc of draft.accounts) {
+        if (acc.provider === 'codex' && updatedIds.includes(acc.id)) {
+          acc.quarantined = false;
+          delete acc.quarantineReason;
+        }
+      }
+    });
+  }
+
+  private async discoverCodexSiblingWorkspaces(
+    reg: RegistryData,
+    sourceAccount: AccountRecord,
+    sourcePayloadSerialized: string,
+  ): Promise<void> {
+    if (sourceAccount.provider !== 'codex' || sourceAccount.authMethod !== 'chatgpt') return;
+
+    let parsed;
+    try {
+      parsed = parseCodexAuthJson(sourcePayloadSerialized);
+    } catch {
+      return;
+    }
+    if (
+      parsed.authMode !== 'chatgpt' ||
+      isCodexBusinessPinnedToken(parsed) ||
+      !parsed.accessToken ||
+      !parsed.chatgptUserId ||
+      !parsed.chatgptAccountId
+    ) {
+      return;
+    }
+
+    const workspaces = await fetchCodexPaidWorkspaces(
+      parsed.accessToken,
+      parsed.chatgptAccountId,
+      this.http,
+    );
+    if (workspaces.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    for (const ws of workspaces) {
+      if (ws.accountId === sourceAccount.externalIds.chatgptAccountId) continue;
+
+      const recordKey = `${parsed.chatgptUserId}::${ws.accountId}`;
+      const siblingId = codexAccountIdFromRecordKey(recordKey);
+      const existing = reg.accounts.find((a) => a.provider === 'codex' && a.id === siblingId);
+
+      let seatTier = existing?.seatTier;
+      if ((ws.plan === 'Business' || ws.plan === 'Enterprise') && !seatTier) {
+        seatTier = await fetchCodexWorkspaceSeatTier(
+          parsed.accessToken,
+          ws.accountId,
+          parsed.chatgptUserId,
+          this.http,
+        );
+      }
+
+      if (existing) {
+        if (!existing.displayName && ws.name) existing.displayName = ws.name;
+        if (ws.plan && existing.plan !== ws.plan) existing.plan = ws.plan;
+        if (ws.planExpiresAt) existing.planExpiresAt = ws.planExpiresAt;
+        if (sourceAccount.loginExpiresAt) existing.loginExpiresAt = sourceAccount.loginExpiresAt;
+        if (seatTier) {
+          existing.seatTier = seatTier;
+          existing.metadata = { ...existing.metadata, seatCheckedAt: nowIso };
+        }
+        continue;
+      }
+
+      const siblingRecord: AccountRecord = {
+        id: siblingId,
+        provider: 'codex',
+        slot: this.registry.nextSlot(reg, 'codex'),
+        email: sourceAccount.email,
+        ...(ws.name ? { displayName: ws.name } : {}),
+        authMethod: 'chatgpt',
+        externalIds: {
+          recordKey,
+          chatgptUserId: parsed.chatgptUserId,
+          chatgptAccountId: ws.accountId,
+        },
+        plan: ws.plan,
+        ...(seatTier ? { seatTier } : {}),
+        ...(ws.planExpiresAt ? { planExpiresAt: ws.planExpiresAt } : {}),
+        ...(sourceAccount.loginExpiresAt ? { loginExpiresAt: sourceAccount.loginExpiresAt } : {}),
+        quarantined: false,
+        addedAt: nowIso,
+        ...(seatTier ? { metadata: { seatCheckedAt: nowIso } } : {}),
+      };
+      this.registry.upsertAccount(reg, siblingRecord);
+    }
+  }
+
   public async refreshProviderUsage(
     provider: ProviderId,
     reg?: RegistryData,
@@ -229,7 +468,9 @@ export class AccountSwitchManager {
 
     await Promise.all(
       accounts.map(async (acc) => {
-        if (acc.quarantined && !opts?.force) return;
+        const hasSiblingFallback =
+          provider === 'codex' && Boolean(this.findCodexPersonalSibling(r, acc));
+        if (acc.quarantined && !opts?.force && !hasSiblingFallback) return;
         const lease = await this.usageStore.reserve(provider, acc.id, {
           force: opts?.force,
           ttlMs: offline ? 10_000 : undefined,
@@ -244,12 +485,24 @@ export class AccountSwitchManager {
           return;
         }
 
+        let borrowedFromSibling = false;
+        if (provider === 'codex' && acc.quarantined && hasSiblingFallback) {
+          const retargeted = await this.loadRetargetedCodexSiblingPayload(r, acc);
+          if (retargeted) {
+            payload = retargeted;
+            borrowedFromSibling = true;
+          }
+        }
+
         const isActive = r.providers[provider].activeAccountId === acc.id;
-        if (isActive && adapter.syncLivePayloadIfActive) {
+        if (!borrowedFromSibling && isActive && adapter.syncLivePayloadIfActive) {
           const synced = await adapter.syncLivePayloadIfActive(acc, payload).catch(() => null);
           if (synced) {
             payload = synced;
             await this.vault.saveSecret(provider, acc.id, synced);
+            if (provider === 'codex') {
+              await this.propagateCodexTokenToSiblings(r, acc, synced).catch(() => {});
+            }
           }
         }
 
@@ -259,6 +512,19 @@ export class AccountSwitchManager {
             claudeHeaderProbe: r.settings.claudeHeaderProbe,
             claudeFableProbe: r.settings.claudeFableProbe,
           });
+          if (borrowedFromSibling) {
+            await this.vault.saveSecret(provider, acc.id, payload);
+          }
+          if (!res.quarantined && (borrowedFromSibling || acc.quarantined || acc.quarantineReason)) {
+            await this.registry.mutate((draft) => {
+              const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
+              if (found) {
+                found.quarantined = false;
+                delete found.quarantineReason;
+                delete found.quarantinedFingerprint;
+              }
+            });
+          }
           if (res.updatedPayloadSerialized) {
             await this.vault.saveSecret(provider, acc.id, res.updatedPayloadSerialized);
             if (isActive && adapter.persistActivePayload) {
@@ -274,18 +540,103 @@ export class AccountSwitchManager {
               }
             });
           }
-          if (res.snapshot.plan && res.snapshot.plan !== acc.plan) {
+          const resolvedPlan = res.snapshot.plan ?? acc.plan;
+          const isOrgPlan = resolvedPlan === 'Team' || resolvedPlan === 'Business' || resolvedPlan === 'Enterprise';
+          const resolvedSeatTier = isOrgPlan ? res.snapshot.seatTier ?? acc.seatTier : undefined;
+          const seatCheckedAtRaw = acc.metadata?.seatCheckedAt;
+          const seatCheckedAtMs = typeof seatCheckedAtRaw === 'string' ? Date.parse(seatCheckedAtRaw) : 0;
+          const needSeatMeta =
+            Boolean(res.snapshot.seatTier) && (!Number.isFinite(seatCheckedAtMs) || Date.now() - seatCheckedAtMs >= 600_000);
+          if (
+            (res.snapshot.plan && res.snapshot.plan !== acc.plan) ||
+            resolvedSeatTier !== acc.seatTier ||
+            needSeatMeta
+          ) {
             await this.registry.mutate((draft) => {
               const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
-              if (found) found.plan = res.snapshot.plan;
+              if (found) {
+                if (res.snapshot.plan && res.snapshot.plan !== found.plan) found.plan = res.snapshot.plan;
+                if (resolvedSeatTier) found.seatTier = resolvedSeatTier;
+                else delete found.seatTier;
+                if (res.snapshot.seatTier) {
+                  found.metadata = { ...found.metadata, seatCheckedAt: new Date().toISOString() };
+                }
+              }
             });
           }
           await this.usageStore.recordSuccess(provider, acc.id, res.snapshot, lease.leaseId);
         } catch (err: unknown) {
-          const e = err as { code?: string; message?: string; retryAfterSeconds?: number };
+          // Ignore stale failure if credential was replaced in the vault while this request was in flight.
+          const latestPayload = await this.vault.loadSecret(provider, acc.id).catch(() => null);
+          if (latestPayload && latestPayload !== payload) {
+            await this.usageStore.clearError(provider, acc.id);
+            return;
+          }
+          const e = err as {
+            code?: string;
+            message?: string;
+            retryAfterSeconds?: number;
+            detectedPlan?: string;
+            quarantined?: string;
+            discardLastGood?: boolean;
+          };
+          if (
+            provider === 'codex' &&
+            !borrowedFromSibling &&
+            hasSiblingFallback &&
+            (e.code === 'token_revoked' || e.code === 'http-401')
+          ) {
+            const retargeted = await this.loadRetargetedCodexSiblingPayload(r, acc);
+            if (retargeted) {
+              try {
+                const retryRes = await adapter.fetchUsage(acc, retargeted, {
+                  offline,
+                  claudeHeaderProbe: r.settings.claudeHeaderProbe,
+                  claudeFableProbe: r.settings.claudeFableProbe,
+                });
+                await this.vault.saveSecret(provider, acc.id, retargeted);
+                await this.registry.mutate((draft) => {
+                  const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
+                  if (found) {
+                    found.quarantined = false;
+                    delete found.quarantineReason;
+                    if (retryRes.snapshot.plan && retryRes.snapshot.plan !== found.plan) {
+                      found.plan = retryRes.snapshot.plan;
+                    }
+                    if (retryRes.snapshot.seatTier) {
+                      found.seatTier = retryRes.snapshot.seatTier;
+                      found.metadata = { ...found.metadata, seatCheckedAt: new Date().toISOString() };
+                    }
+                  }
+                });
+                await this.usageStore.recordSuccess(provider, acc.id, retryRes.snapshot, lease.leaseId);
+                return;
+              } catch {
+                // fall through to failure recording
+              }
+            }
+          }
+          if (e.detectedPlan || e.quarantined) {
+            await this.registry.mutate((draft) => {
+              const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
+              if (found) {
+                if (e.detectedPlan && e.detectedPlan !== found.plan) {
+                  found.plan = e.detectedPlan;
+                  if (e.detectedPlan !== 'Business' && e.detectedPlan !== 'Enterprise' && e.detectedPlan !== 'Team') {
+                    delete found.seatTier;
+                  }
+                }
+                if (e.quarantined) {
+                  found.quarantined = true;
+                  found.quarantineReason = e.quarantined;
+                }
+              }
+            });
+          }
           await this.usageStore.recordFailure(provider, acc.id, e.code || e.message || 'fetch_failed', {
             retryAfterSeconds: e.retryAfterSeconds,
             leaseId: lease.leaseId,
+            discardLastGood: e.discardLastGood,
           });
         }
       }),
@@ -309,14 +660,58 @@ export class AccountSwitchManager {
             })
           : await adapter.captureCurrentAccount({ ...opts, slot });
 
-      captured.account.quarantined = false;
-      delete captured.account.quarantineReason;
-
-      const saved = this.registry.upsertAccount(reg, captured.account);
-      this.registry.setActiveAccount(reg, provider, saved.id);
-      await this.vault.saveSecret(provider, saved.id, captured.payloadSerialized);
-      return saved;
+      return this.commitCapturedCodexOrProvider(reg, provider, captured);
     });
+  }
+
+  public async importCodexAuthRaw(
+    raw: string,
+    opts?: {
+      alias?: string;
+      emailOverride?: string;
+      activateLive?: boolean;
+      restartDaemon?: boolean;
+    },
+  ): Promise<AccountRecord> {
+    const saved = await this.registry.mutate(async (reg) => {
+      const slot = this.registry.nextSlot(reg, 'codex');
+      const captured = await this.codex.buildAccountFromAuthRaw(raw, {
+        slot,
+        alias: opts?.alias,
+        emailOverride: opts?.emailOverride,
+      });
+      return this.commitCapturedCodexOrProvider(reg, 'codex', captured);
+    });
+
+    if (opts?.activateLive !== false) {
+      const codexHome = getCodexHome();
+      await atomicWriteFile(getCodexAuthPath(codexHome), raw, 0o600);
+      await coordinateCodexDaemon({
+        codexHome,
+        restartDaemon: opts?.restartDaemon,
+      }).catch(() => {});
+    }
+
+    return saved;
+  }
+
+  private async commitCapturedCodexOrProvider(
+    reg: RegistryData,
+    provider: ProviderId,
+    captured: { account: AccountRecord; payloadSerialized: string },
+  ): Promise<AccountRecord> {
+    captured.account.quarantined = false;
+    delete captured.account.quarantineReason;
+
+    const saved = this.registry.upsertAccount(reg, captured.account);
+    this.registry.setActiveAccount(reg, provider, saved.id);
+    await this.vault.saveSecret(provider, saved.id, captured.payloadSerialized);
+    await this.usageStore.clearError(provider, saved.id);
+    if (provider === 'codex') {
+      await this.discoverCodexSiblingWorkspaces(reg, saved, captured.payloadSerialized);
+      await this.propagateCodexTokenToSiblings(reg, saved, captured.payloadSerialized, reg);
+    }
+    return saved;
   }
 
   public async addClaudeToken(
@@ -341,86 +736,150 @@ export class AccountSwitchManager {
     query?: string,
     opts?: SwitchOptions & { strategy?: SwitchStrategy },
   ): Promise<SwitchResult> {
-    const reg = await this.registry.load();
-    const activeId = reg.providers[provider].activeAccountId;
+    return withFileLock(path.join(this.home, `switch-${provider}.lock`), async () => {
+      const reg = await this.registry.load();
+      const activeId = reg.providers[provider].activeAccountId;
 
-    let target: AccountRecord;
-    if (query) {
-      target = this.registry.resolveAccount(reg, provider, query);
-    } else {
-      const ordered = this.registry.listAccounts(reg, provider);
-      const candidates = await Promise.all(
-        ordered.map(async (account) => ({
-          account,
-          usage: await this.usageStore.getCached(provider, account.id),
-        })),
-      );
-      const picked = selectManualSwitchTarget(
-        candidates,
-        activeId,
-        opts?.strategy ?? 'next-available',
-        reg.settings.autoswitch,
-      );
-      if (!picked) {
-        throw new AccswError(
-          'account_not_found',
-          `No eligible ${provider} account available to switch to`,
+      let target: AccountRecord;
+      if (query) {
+        target = this.registry.resolveAccount(reg, provider, query);
+      } else {
+        const ordered = this.registry.listAccounts(reg, provider);
+        const candidates = await Promise.all(
+          ordered.map(async (account) => ({
+            account,
+            usage: await this.usageStore.getCached(provider, account.id),
+          })),
         );
+        const picked = selectManualSwitchTarget(
+          candidates,
+          activeId,
+          opts?.strategy ?? 'next-available',
+          reg.settings.autoswitch,
+        );
+        if (!picked) {
+          throw new AccswError(
+            'account_not_found',
+            `No eligible ${provider} account available to switch to`,
+          );
+        }
+        target = picked.account;
       }
-      target = picked.account;
-    }
 
-    if (target.id === activeId && !opts?.force) {
-      return {
-        provider,
-        switched: false,
-        fromAccountId: activeId,
-        toAccountId: target.id,
-        toLabel: accountDisplayLabel(target),
-        impact: 'hot',
-        reason: 'already_active',
-        warnings: [],
-      };
-    }
-
-    const payload = await this.vault.loadSecret(provider, target.id);
-    if (!payload) {
-      throw new AccswError('credential_not_found', `Missing stored secret for ${accountDisplayLabel(target)}`);
-    }
-
-    const adapter = this.getAdapter(provider);
-    const knownIds = reg.accounts.filter((a) => a.provider === provider).map((a) => a.id);
-
-    const saveOutgoing = async (liveSerialized: string) => {
-      if (activeId) {
-        await this.vault.saveSecret(provider, activeId, liveSerialized);
+      let repairedDriftReason: string | undefined;
+      if (target.id === activeId && !opts?.force) {
+        if (provider === 'antigravity') {
+          const drift = await this.antigravity.checkDrift(target);
+          if (drift.driftDetected) {
+            repairedDriftReason =
+              drift.kind === 'account_mismatch'
+                ? `repaired_live_drift (was ${drift.liveEmail ?? drift.liveAccountId ?? 'unknown'})`
+                : drift.kind === 'missing_live'
+                  ? 'repaired_missing_live'
+                  : 'repaired_storage_drift';
+          }
+        }
+        if (!repairedDriftReason) {
+          return {
+            provider,
+            switched: false,
+            fromAccountId: activeId,
+            toAccountId: target.id,
+            toLabel: accountDisplayLabel(target),
+            impact: 'hot',
+            reason: 'already_active',
+            warnings: [],
+          };
+        }
       }
-    };
-    const saveRotatedTarget = async (newSerialized: string) => {
-      await this.vault.saveSecret(provider, target.id, newSerialized);
-    };
 
-    const result =
-      provider === 'antigravity'
-        ? await this.antigravity.switchToAccount(target, payload, {
-            ...opts,
-            fromAccountId: activeId,
-            allKnownAccountIds: knownIds,
-            saveOutgoing,
-          })
-        : await adapter.switchToAccount(target, payload, {
-            ...opts,
-            fromAccountId: activeId,
-            saveOutgoing,
-            saveRotatedTarget,
+      if (provider === 'codex' && activeId) {
+        const outgoingAcc = reg.accounts.find((a) => a.provider === 'codex' && a.id === activeId);
+        if (outgoingAcc) {
+          const outgoingVault = await this.vault.loadSecret('codex', activeId);
+          if (outgoingVault) {
+            const synced = await this.codex
+              .syncLivePayloadIfActive(outgoingAcc, outgoingVault)
+              .catch(() => null);
+            if (synced) {
+              await this.vault.saveSecret('codex', activeId, synced);
+              await this.propagateCodexTokenToSiblings(reg, outgoingAcc, synced).catch(() => {});
+            }
+          }
+        }
+      }
+
+      let payload = await this.vault.loadSecret(provider, target.id);
+      if (!payload) {
+        throw new AccswError('credential_not_found', `Missing stored secret for ${accountDisplayLabel(target)}`);
+      }
+      if (provider === 'codex' && target.quarantined) {
+        const healed = await this.loadRetargetedCodexSiblingPayload(reg, target);
+        if (healed) {
+          payload = healed;
+          await this.vault.saveSecret('codex', target.id, healed);
+          await this.registry.mutate((draft) => {
+            const found = draft.accounts.find((a) => a.provider === 'codex' && a.id === target.id);
+            if (found) {
+              found.quarantined = false;
+              delete found.quarantineReason;
+            }
           });
+        }
+      }
 
-    await this.registry.mutate((draft) => {
-      this.registry.setActiveAccount(draft, provider, target.id);
+      const adapter = this.getAdapter(provider);
+      const knownIds = reg.accounts.filter((a) => a.provider === provider).map((a) => a.id);
+
+      const saveOutgoing = async (liveSerialized: string) => {
+        if (activeId) {
+          await this.vault.saveSecret(provider, activeId, liveSerialized);
+          if (provider === 'codex') {
+            const activeAcc = reg.accounts.find((a) => a.provider === 'codex' && a.id === activeId);
+            if (activeAcc) {
+              await this.propagateCodexTokenToSiblings(reg, activeAcc, liveSerialized).catch(() => {});
+            }
+          }
+        }
+      };
+      const saveRotatedTarget = async (newSerialized: string) => {
+        await this.vault.saveSecret(provider, target.id, newSerialized);
+      };
+
+      const fromAccountEmail = activeId
+        ? reg.accounts.find((a) => a.provider === provider && a.id === activeId)?.email
+        : undefined;
+      const result =
+        provider === 'antigravity'
+          ? await this.antigravity.switchToAccount(target, payload, {
+              ...opts,
+              fromAccountId: activeId,
+              fromAccountEmail,
+              allKnownAccountIds: knownIds,
+              saveOutgoing: repairedDriftReason ? undefined : saveOutgoing,
+            })
+          : await adapter.switchToAccount(target, payload, {
+              ...opts,
+              fromAccountId: activeId,
+              fromAccountEmail,
+              saveOutgoing,
+              saveRotatedTarget,
+            });
+
+      if (repairedDriftReason) {
+        result.reason = repairedDriftReason;
+        result.warnings.unshift(
+          `Live Antigravity credential had drifted (${repairedDriftReason}); re-synced ${accountDisplayLabel(target)} from vault.`,
+        );
+      } else {
+        await this.registry.mutate((draft) => {
+          this.registry.setActiveAccount(draft, provider, target.id);
+        });
+        await this.autoState.recordSwitch(provider, activeId, target.id);
+      }
+
+      return result;
     });
-    await this.autoState.recordSwitch(provider, activeId, target.id);
-
-    return result;
   }
 
   public async rotateProvider(

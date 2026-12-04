@@ -6,6 +6,7 @@ import {
   type OsSecurityBackend,
   type SwitchResult,
   type UsageSnapshot,
+  accountDisplayLabel,
 } from '@accsw/core';
 import type { CaptureOptions, ProviderAdapter, SwitchOptions, UsageFetchOptions } from '../index.js';
 import {
@@ -26,6 +27,7 @@ import {
   fetchClaudeProfile,
   fetchClaudeUsage,
   isClaudeAccessTokenExpired,
+  mapClaudeSeatTier,
   refreshClaudeWithGate,
 } from './oauth.js';
 import { launchClaudeSession } from './session.js';
@@ -110,18 +112,30 @@ export class ClaudeAdapter implements ProviderAdapter {
     const email = opts.emailOverride?.trim() || live.email || 'unknown@claude.local';
     const accountId = live.accountIdHint!;
 
+    const oa = live.payload.oauthAccount as Record<string, unknown> | null | undefined;
     let plan = oauth?.subscriptionType;
+    let seatTier = mapClaudeSeatTier(
+      typeof oa?.seatTier === 'string' ? oa.seatTier : undefined,
+      typeof oa?.userRateLimitTier === 'string'
+        ? oa.userRateLimitTier
+        : typeof oa?.organizationRateLimitTier === 'string'
+          ? oa.organizationRateLimitTier
+          : undefined,
+      typeof oa?.organizationType === 'string' ? oa.organizationType : plan,
+    );
     if (!isApiKey && !isSetup && oauth?.accessToken) {
       const profile = await fetchClaudeProfile(oauth.accessToken, this.http);
       if (profile?.planLabel) plan = profile.planLabel;
+      if (profile?.seatTier) seatTier = profile.seatTier;
     }
 
+    const manualAlias = opts.alias?.trim() || undefined;
     const account: AccountRecord = {
       id: accountId,
       provider: 'claude',
       slot: opts.slot,
       email: email.toLowerCase(),
-      alias: opts.alias,
+      ...(manualAlias ? { alias: manualAlias, aliasManual: true } : {}),
       displayName: live.payload.oauthAccount?.organizationName,
       authMethod: isApiKey ? 'apikey' : isSetup ? 'setup-token' : 'oauth',
       externalIds: {
@@ -133,6 +147,7 @@ export class ClaudeAdapter implements ProviderAdapter {
           : {}),
       },
       plan,
+      ...(seatTier ? { seatTier } : {}),
       loginExpiresAt: claudeLoginExpiresAtIso(live.payload.credentialsRaw),
       addedAt: new Date().toISOString(),
       lastUsedAt: new Date().toISOString(),
@@ -153,6 +168,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       throw new AccswError('usage', 'Claude token must start with sk-ant-');
     }
 
+    const manualAlias = opts.alias?.trim() || undefined;
     const isSetup = trimmed.startsWith('sk-ant-oat');
     if (isSetup) {
       const credentialsRaw = JSON.stringify({
@@ -171,7 +187,7 @@ export class ClaudeAdapter implements ProviderAdapter {
           provider: 'claude',
           slot: opts.slot,
           email: email.toLowerCase(),
-          alias: opts.alias,
+          ...(manualAlias ? { alias: manualAlias, aliasManual: true } : {}),
           authMethod: 'setup-token',
           externalIds: {},
           plan: 'Setup Token',
@@ -194,7 +210,7 @@ export class ClaudeAdapter implements ProviderAdapter {
         provider: 'claude',
         slot: opts.slot,
         email: email.toLowerCase(),
-        alias: opts.alias,
+        ...(manualAlias ? { alias: manualAlias, aliasManual: true } : {}),
         authMethod: 'apikey',
         externalIds: {},
         plan: 'API Key',
@@ -243,18 +259,25 @@ export class ClaudeAdapter implements ProviderAdapter {
     await withClaudeLocks(
       async () => {
         const live = await readLiveClaudeCredentials(this.osSecurity);
-        if (!opts.force && live.raw && opts.saveOutgoing) {
-          const globalCfg = await readClaudeGlobalConfig();
-          const outgoingPayload: ClaudeSlotPayload = {
-            credentialsRaw: live.raw,
-            oauthAccount: (globalCfg?.oauthAccount as ClaudeSlotPayload['oauthAccount']) ?? null,
-            primaryApiKey:
-              typeof globalCfg?.primaryApiKey === 'string' ? globalCfg.primaryApiKey : undefined,
-          };
-          await opts.saveOutgoing(
-            JSON.stringify(outgoingPayload),
-            claudeCredentialFingerprint(live.raw),
-          );
+        if (!opts.force && live.raw && opts.saveOutgoing && opts.fromAccountId) {
+          const liveInfo = await this.readLiveAccount().catch(() => null);
+          if (liveInfo?.accountIdHint === opts.fromAccountId) {
+            const globalCfg = await readClaudeGlobalConfig();
+            const outgoingPayload: ClaudeSlotPayload = {
+              credentialsRaw: live.raw,
+              oauthAccount: (globalCfg?.oauthAccount as ClaudeSlotPayload['oauthAccount']) ?? null,
+              primaryApiKey:
+                typeof globalCfg?.primaryApiKey === 'string' ? globalCfg.primaryApiKey : undefined,
+            };
+            await opts.saveOutgoing(
+              JSON.stringify(outgoingPayload),
+              claudeCredentialFingerprint(live.raw),
+            );
+          } else if (liveInfo?.accountIdHint) {
+            warnings.push(
+              `Live Claude credential (${liveInfo.email}) did not match outgoing account ${opts.fromAccountId}; skipped overwriting outgoing vault slot.`,
+            );
+          }
         }
 
         const mergedCredentials = mergeSharedCredentialFields(
@@ -277,7 +300,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       switched: true,
       fromAccountId: opts.fromAccountId,
       toAccountId: target.id,
-      toLabel: target.alias ? `${target.alias} (${target.email})` : target.email,
+      toLabel: accountDisplayLabel(target),
       impact: 'hot',
       warnings,
     };
@@ -324,17 +347,36 @@ export class ClaudeAdapter implements ProviderAdapter {
       fableProbe: opts.claudeFableProbe,
     });
     const activeOauth = extractClaudeOAuthData(payload.credentialsRaw);
+    const oa = payload.oauthAccount as Record<string, unknown> | null | undefined;
+    const localSeatTier = mapClaudeSeatTier(
+      typeof oa?.seatTier === 'string' ? oa.seatTier : undefined,
+      typeof oa?.userRateLimitTier === 'string'
+        ? oa.userRateLimitTier
+        : typeof oa?.organizationRateLimitTier === 'string'
+          ? oa.organizationRateLimitTier
+          : undefined,
+      typeof oa?.organizationType === 'string' ? oa.organizationType : account.plan,
+    );
+    const isOrgPlan = account.plan === 'Team' || account.plan === 'Enterprise';
     const needsProfilePlan =
       !account.plan ||
       /^[a-z]+$/.test(account.plan) ||
-      (account.plan === 'Max 5x' && Boolean(account.externalIds.organizationUuid));
+      (account.plan === 'Max 5x' && Boolean(account.externalIds.organizationUuid)) ||
+      (isOrgPlan && !account.seatTier && !localSeatTier);
+    let profileSeatTier: string | undefined;
     if (needsProfilePlan && activeOauth?.accessToken && !isClaudeSetupToken(activeOauth)) {
       const profile = await fetchClaudeProfile(activeOauth.accessToken, this.http);
       if (profile?.planLabel) {
         snapshot.plan = profile.planLabel;
       }
+      profileSeatTier = profile?.seatTier;
     }
     if (account.plan && !snapshot.plan) snapshot.plan = account.plan;
+    const resolvedPlan = snapshot.plan ?? account.plan;
+    if (resolvedPlan === 'Team' || resolvedPlan === 'Enterprise') {
+      const seatTier = profileSeatTier ?? localSeatTier ?? account.seatTier;
+      if (seatTier) snapshot.seatTier = seatTier;
+    }
 
     return { snapshot, updatedPayloadSerialized };
   }

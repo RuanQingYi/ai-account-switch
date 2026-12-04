@@ -58,4 +58,57 @@ describe('@accsw/server', () => {
     });
     expect(unconfirmed.status).toBe(400);
   });
+
+  it('exposes seatTier, displayName, quarantined, and quarantineReason on /api/v1/state', async () => {
+    const mgr = new AccountSwitchManager({
+      home: path.join(getAccswHome(), 'server-state-meta-test'),
+      osSecurity: new MemoryOsSecurityBackend(),
+    });
+    await mgr.registry.mutate((reg) => {
+      mgr.registry.upsertAccount(reg, {
+        id: 'cx_biz1',
+        provider: 'codex',
+        slot: 1,
+        email: 'biz@example.com',
+        displayName: 'Acme Workspace',
+        authMethod: 'chatgpt',
+        externalIds: { chatgptAccountId: 'org-acme' },
+        plan: 'Business',
+        seatTier: 'Standard',
+        quarantined: true,
+        quarantineReason: 'token_revoked',
+        addedAt: '2026-12-01T00:00:00Z',
+      });
+    });
+
+    const started = await startLocalServer({ manager: mgr, port: 0 });
+    try {
+      const resp = await fetch(`${started.url}/api/v1/state?offline=1`, {
+        headers: { 'X-Accsw-Token': started.sessionToken },
+      });
+      expect(resp.status).toBe(200);
+      const body = (await resp.json()) as {
+        providers: {
+          codex: {
+            accounts: Array<{
+              account: {
+                id: string;
+                displayName?: string;
+                seatTier?: string;
+                quarantined?: boolean;
+                quarantineReason?: string;
+              };
+            }>;
+          };
+        };
+      };
+      const row = body.providers.codex.accounts.find((a) => a.account.id === 'cx_biz1');
+      expect(row?.account.displayName).toBe('Acme Workspace');
+      expect(row?.account.seatTier).toBe('Standard');
+      expect(row?.account.quarantined).toBe(true);
+      expect(row?.account.quarantineReason).toBe('token_revoked');
+    } finally {
+      await started.close();
+    }
+  });
 });

@@ -11,6 +11,7 @@ export interface CaptureOptions {
 
 export interface SwitchOptions {
   fromAccountId?: string;
+  fromAccountEmail?: string;
   target?: 'all' | 'cli' | 'desktop';
   relaunch?: boolean;
   closeDesktop?: boolean;

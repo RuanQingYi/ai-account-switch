@@ -24,10 +24,12 @@ const AccountRecordSchema = z.object({
   slot: z.number().int().positive(),
   email: z.string().min(1),
   alias: z.string().optional(),
+  aliasManual: z.boolean().optional(),
   displayName: z.string().optional(),
   authMethod: z.string().min(1),
   externalIds: z.record(z.string(), z.string()).default({}),
   plan: z.string().optional(),
+  seatTier: z.string().optional(),
   planExpiresAt: z.string().optional(),
   loginExpiresAt: z.string().optional(),
   disabled: z.boolean().optional(),
@@ -147,13 +149,17 @@ export function createDefaultRegistry(): RegistryData {
   };
 }
 
+export function displayAlias(acc: Pick<AccountRecord, 'alias' | 'aliasManual'>): string | undefined {
+  const clean = acc.alias?.trim();
+  if (!clean || acc.aliasManual !== true) return undefined;
+  return clean;
+}
+
 export function accountDisplayLabel(acc: AccountRecord): string {
-  const base = acc.alias ? `${acc.alias} (${acc.email})` : acc.email;
+  const alias = displayAlias(acc);
+  const base = alias ? `${alias} (${acc.email})` : acc.email;
   const projectId = acc.externalIds.projectId;
   if (projectId) return `${base} [${projectId}]`;
-  if (acc.displayName && acc.displayName !== acc.email && !acc.alias) {
-    return `${acc.email} (${acc.displayName})`;
-  }
   return base;
 }
 
@@ -281,13 +287,20 @@ export class RegistryStore {
       const merged: AccountRecord = {
         ...existing,
         ...account,
+        slot: existing.slot,
         alias: account.alias ?? existing.alias,
+        aliasManual: account.alias !== undefined ? account.aliasManual : existing.aliasManual,
         disabled: account.disabled ?? existing.disabled,
         thresholdPct: account.thresholdPct ?? existing.thresholdPct,
         weeklyThresholdPct: account.weeklyThresholdPct ?? existing.weeklyThresholdPct,
         priorityTier: account.priorityTier ?? existing.priorityTier,
         addedAt: existing.addedAt,
       };
+      if (account.quarantined === false) {
+        merged.quarantined = false;
+        delete merged.quarantineReason;
+        delete merged.quarantinedFingerprint;
+      }
       reg.accounts[idx] = merged;
       return merged;
     }
@@ -433,8 +446,10 @@ export class RegistryStore {
         );
       }
       target.alias = clean;
+      target.aliasManual = true;
     } else {
       delete target.alias;
+      delete target.aliasManual;
     }
     return target;
   }
