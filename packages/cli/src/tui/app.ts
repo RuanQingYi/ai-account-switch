@@ -13,6 +13,7 @@ import {
   rainbowText,
   renderBox,
   sampleRainbow,
+  seatBadge,
   truncateVis,
   visibleWidth,
 } from '../ui-theme.js';
@@ -84,14 +85,14 @@ export async function runLiveTui(
 
     const innerW = cols - 4;
     const barSlots = innerW >= 106 ? 6 : innerW >= 90 ? 4 : 0;
-    const acctW = Math.max(20, Math.min(36, innerW - (barSlots > 0 ? 68 : 54)));
+    const acctW = Math.max(20, Math.min(34, innerW - (barSlots > 0 ? 76 : 62)));
 
     const bodyLines: string[] = [];
     if (rows.length === 0) {
       bodyLines.push(fg(PALETTE.muted, '  No accounts stored for this tab. Run `accsw add <provider>` or `accsw migrate`.'));
     } else {
       bodyLines.push(
-        `${' '.repeat(4)} ${padEndVis(fg(PALETTE.cyan, 'PROVIDER', { bold: true }), 12)} ${padEndVis(fg(PALETTE.cyan, 'ACCOUNT', { bold: true }), acctW)} ${padEndVis(fg(PALETTE.cyan, 'PLAN', { bold: true }), 10)} ${padEndVis(fg(PALETTE.cyan, '5H QUOTA', { bold: true }), barSlots > 0 ? 22 : 15)} ${fg(PALETTE.cyan, 'WEEKLY', { bold: true })}`,
+        `${' '.repeat(4)} ${padEndVis(fg(PALETTE.cyan, 'PROVIDER', { bold: true }), 12)} ${padEndVis(fg(PALETTE.cyan, 'ACCOUNT', { bold: true }), acctW)} ${padEndVis(fg(PALETTE.cyan, 'PLAN', { bold: true }), 18)} ${padEndVis(fg(PALETTE.cyan, '5H QUOTA', { bold: true }), barSlots > 0 ? 22 : 15)} ${fg(PALETTE.cyan, 'WEEKLY', { bold: true })}`,
       );
       bodyLines.push(rainbowDivider(innerW - 2, phase));
 
@@ -111,14 +112,38 @@ export async function runLiveTui(
             : fg(isSel ? PALETTE.gold : PALETTE.text, rawLabel, { bold: isSel }),
           acctW,
         );
-        const planCol = padEndVis(planBadge(row.usage?.plan || row.account.plan), 10);
+        const seatTag = seatBadge(row.usage?.seatTier || row.account.seatTier);
+        const planRaw = planBadge(row.usage?.plan || row.account.plan);
+        const planCol = padEndVis(seatTag ? `${planRaw} ${seatTag}` : planRaw, 18);
+        const groups = row.usage?.groups ?? [];
+        const hasMultiGroups = groups.length > 1;
         const f5 = padEndVis(
-          formatQuotaCell(row.usage?.fiveHour, row.usage?.stale, { barSlots }),
+          hasMultiGroups
+            ? fg(PALETTE.dim, '—')
+            : formatQuotaCell(row.usage?.fiveHour, row.usage?.stale, { barSlots }),
           barSlots > 0 ? 22 : 15,
         );
-        const f7 = formatQuotaCell(row.usage?.weekly, row.usage?.stale, { barSlots });
+        const f7 = hasMultiGroups
+          ? fg(PALETTE.dim, '—')
+          : formatQuotaCell(row.usage?.weekly, row.usage?.stale, { barSlots });
         const line = `${cursor} ${activeMark} ${provCol} ${acctCol} ${planCol} ${f5} ${f7}`;
         bodyLines.push(isSel ? `\x1b[48;2;30;38;62m${padEndVis(line, innerW - 2)}\x1b[0m` : line);
+
+        if (hasMultiGroups) {
+          const prefixW = 4 + 12 + 1;
+          for (const g of groups) {
+            const gCol = padEndVis(
+              fg(PALETTE.muted, `${GLYPHS.branch} ${truncateVis(g.name, acctW + 8)}`),
+              acctW + 11,
+            );
+            const gf5 = padEndVis(
+              formatQuotaCell(g.fiveHour, row.usage?.stale, { barSlots }),
+              barSlots > 0 ? 22 : 15,
+            );
+            const gf7 = formatQuotaCell(g.weekly, row.usage?.stale, { barSlots });
+            bodyLines.push(`${' '.repeat(prefixW)}${gCol} ${gf5} ${gf7}`);
+          }
+        }
       });
     }
 

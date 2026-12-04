@@ -129,9 +129,20 @@ export async function fetchAgyUsage(
     timeoutMs: 12_000,
   });
 
+  if (summaryResp.status === 403 && plan?.toLowerCase() === 'free') {
+    return {
+      provider: 'antigravity',
+      accountId,
+      plan: 'Free',
+      fetchedAt: new Date().toISOString(),
+      source: 'api',
+    };
+  }
+
   if (summaryResp.status < 200 || summaryResp.status >= 300) {
     throw Object.assign(new Error(`http-${summaryResp.status}`), {
       code: `http-${summaryResp.status}`,
+      detectedPlan: plan,
     });
   }
 

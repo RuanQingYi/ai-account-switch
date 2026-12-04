@@ -32,7 +32,7 @@ export interface PollPolicy {
 
 export const DEFAULT_POLL_POLICIES: Record<ProviderId, PollPolicy> = {
   // Claude's /api/oauth/usage has a strict ~28-30 req/hour sliding window cap.
-  claude: { ttlMs: 180_000, baseBackoffMs: 60_000, maxBackoffMs: 3_600_000 },
+  claude: { ttlMs: 180_000, baseBackoffMs: 60_000, maxBackoffMs: 600_000 },
   codex: { ttlMs: 60_000, baseBackoffMs: 15_000, maxBackoffMs: 600_000 },
   antigravity: { ttlMs: 60_000, baseBackoffMs: 15_000, maxBackoffMs: 600_000 },
 };
@@ -113,7 +113,19 @@ export class UsageStore {
   public async getCached(provider: ProviderId, accountId: string, nowMs = Date.now()): Promise<UsageSnapshot | null> {
     const cache = await this.loadUnlocked();
     const entry = cache.entries[this.key(provider, accountId)];
-    if (!entry?.lastGood) return null;
+    if (!entry) return null;
+    if (!entry.lastGood) {
+      if (!entry.lastError) return null;
+      return {
+        provider,
+        accountId,
+        fetchedAt: entry.lastAttemptAt ?? new Date(nowMs).toISOString(),
+        source: 'cache',
+        stale: true,
+        error: entry.lastError,
+        retryAfterAt: entry.retryAfterAt,
+      };
+    }
 
     const snap: UsageSnapshot = {
       ...entry.lastGood,
@@ -240,7 +252,7 @@ export class UsageStore {
     provider: ProviderId,
     accountId: string,
     errorCode: string,
-    opts?: { retryAfterSeconds?: number; leaseId?: string; nowMs?: number },
+    opts?: { retryAfterSeconds?: number; leaseId?: string; nowMs?: number; discardLastGood?: boolean },
   ): Promise<UsageSnapshot | null> {
     const nowMs = opts?.nowMs ?? Date.now();
     const policy = DEFAULT_POLL_POLICIES[provider];
@@ -258,18 +270,39 @@ export class UsageStore {
         entry.leaseExpiresAt = undefined;
       }
 
+      if (opts?.discardLastGood) {
+        entry.lastGood = undefined;
+        entry.lastGoodAt = undefined;
+      }
       entry.consecutiveErrors += 1;
       entry.lastError = errorCode;
 
-      const backoffMs =
-        opts?.retryAfterSeconds !== undefined
-          ? Math.max(1000, opts.retryAfterSeconds * 1000)
-          : Math.min(policy.maxBackoffMs, policy.baseBackoffMs * 2 ** (entry.consecutiveErrors - 1));
+      const expBackoffMs = Math.min(
+        policy.maxBackoffMs,
+        policy.baseBackoffMs * 2 ** Math.min(Math.max(0, entry.consecutiveErrors - 1), 20),
+      );
+      const retryAfterMs =
+        typeof opts?.retryAfterSeconds === 'number' &&
+        Number.isFinite(opts.retryAfterSeconds) &&
+        opts.retryAfterSeconds > 0
+          ? opts.retryAfterSeconds * 1000
+          : 0;
+      const backoffMs = Math.max(expBackoffMs, retryAfterMs);
       entry.retryAfterAt = new Date(nowMs + backoffMs).toISOString();
       cache.entries[k] = entry;
       await this.saveUnlocked(cache);
 
-      if (!entry.lastGood) return null;
+      if (!entry.lastGood) {
+        return {
+          provider,
+          accountId,
+          fetchedAt: entry.lastAttemptAt ?? new Date(nowMs).toISOString(),
+          source: 'cache',
+          stale: true,
+          error: errorCode,
+          retryAfterAt: entry.retryAfterAt,
+        };
+      }
       return {
         ...entry.lastGood,
         stale: true,
@@ -289,6 +322,22 @@ export class UsageStore {
         consecutiveErrors: 0,
       };
       entry.holdUntil = holdSeconds > 0 ? new Date(nowMs + holdSeconds * 1000).toISOString() : undefined;
+      cache.entries[k] = entry;
+      await this.saveUnlocked(cache);
+    });
+  }
+
+  public async clearError(provider: ProviderId, accountId: string): Promise<void> {
+    await withFileLock(`${this.cachePath}.lock`, async () => {
+      const cache = await this.loadUnlocked();
+      const k = this.key(provider, accountId);
+      const entry = cache.entries[k];
+      if (!entry) return;
+      entry.lastError = undefined;
+      entry.retryAfterAt = undefined;
+      entry.consecutiveErrors = 0;
+      entry.leaseOwner = undefined;
+      entry.leaseExpiresAt = undefined;
       cache.entries[k] = entry;
       await this.saveUnlocked(cache);
     });

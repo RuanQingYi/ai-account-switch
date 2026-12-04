@@ -55,12 +55,16 @@ export interface ResetCreditCard {
   status: string;
   expiresAt?: string;
   title?: string;
+  resetsLeft?: number;
+  usableNow?: boolean;
+  clears?: string[];
 }
 
 export interface UsageSnapshot {
   provider: ProviderId;
   accountId: string;
   plan?: string;
+  seatTier?: string;
   fiveHour?: QuotaWindow;
   weekly?: QuotaWindow;
   groups?: QuotaGroupSummary[];
@@ -87,10 +91,12 @@ export interface AccountRecord {
   slot: number;
   email: string;
   alias?: string;
+  aliasManual?: boolean;
   displayName?: string;
   authMethod: string;
   externalIds: Record<string, string>;
   plan?: string;
+  seatTier?: string;
   planExpiresAt?: string;
   loginExpiresAt?: string;
   disabled?: boolean;

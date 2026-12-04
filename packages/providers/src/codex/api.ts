@@ -5,7 +5,7 @@ import {
   type ResetCreditCard,
   type UsageSnapshot,
 } from '@accsw/core';
-import { normalizeCodexPlanLabel } from './auth.js';
+import { normalizeCodexPlanLabel, normalizeCodexSeatTier } from './auth.js';
 
 export const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
 export const CODEX_RESET_CREDITS_URL =
@@ -13,6 +13,8 @@ export const CODEX_RESET_CREDITS_URL =
 export const CODEX_RESET_CONSUME_URL =
   'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume';
 export const CODEX_ACCOUNTS_URL = 'https://chatgpt.com/backend-api/accounts';
+export const CODEX_ACCOUNTS_CHECK_URL = 'https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27';
+export const CODEX_SUBSCRIPTIONS_URL = 'https://chatgpt.com/backend-api/subscriptions';
 export const OPENAI_ME_URL = 'https://api.openai.com/v1/me';
 
 export type ConsumeOutcome =
@@ -91,13 +93,29 @@ export async function fetchCodexUsageApi(
 
   if (resp.status < 200 || resp.status >= 300) {
     const retryAfter = resp.headers['retry-after'] ? Number(resp.headers['retry-after']) : undefined;
+    const retryAfterSeconds = Number.isFinite(retryAfter) ? retryAfter : undefined;
+    let bodyCode: string | undefined;
+    try {
+      const errBody = JSON.parse(resp.body) as { error?: { code?: string }; code?: string };
+      bodyCode = errBody?.error?.code ?? errBody?.code;
+    } catch {
+      // non-JSON error body
+    }
+    if (resp.status === 401 && (bodyCode === 'token_revoked' || bodyCode === 'invalidated_oauth_token')) {
+      throw Object.assign(new Error('token_revoked'), {
+        code: 'token_revoked',
+        quarantined: 'OpenAI revoked OAuth token (re-login required)',
+        retryAfterSeconds,
+      });
+    }
     throw Object.assign(new Error(`http-${resp.status}`), {
       code: `http-${resp.status}`,
-      retryAfterSeconds: Number.isFinite(retryAfter) ? retryAfter : undefined,
+      retryAfterSeconds,
     });
   }
 
   const data = JSON.parse(resp.body) as {
+    account_id?: string;
     plan_type?: string;
     credits?: { has_credits?: boolean; unlimited?: boolean; balance?: string | number | null };
     rate_limit_reset_credits?: { available_count?: number };
@@ -106,6 +124,14 @@ export async function fetchCodexUsageApi(
       secondary_window?: unknown;
     };
   };
+
+  if (typeof data.account_id === 'string' && data.account_id.trim() && data.account_id.trim() !== chatgptAccountId) {
+    throw Object.assign(new Error('workspace_mismatch'), {
+      code: 'workspace_mismatch',
+      quarantined: 'Token is pinned to another workspace (re-login to Personal workspace required)',
+      discardLastGood: true,
+    });
+  }
 
   const fiveHour = parseWhamWindow(data.rate_limit?.primary_window);
   const weekly = parseWhamWindow(data.rate_limit?.secondary_window);
@@ -159,6 +185,83 @@ export async function fetchCodexUsageApi(
   };
 }
 
+export interface CodexWorkspaceInfo {
+  accountId: string;
+  name?: string;
+  plan: string;
+  planExpiresAt?: string;
+}
+
+const PAID_CODEX_WORKSPACE_PLANS = new Set(['Business', 'Enterprise', 'Edu']);
+
+export async function fetchCodexPaidWorkspaces(
+  accessToken: string,
+  chatgptAccountId: string,
+  http: HttpTransport,
+): Promise<CodexWorkspaceInfo[]> {
+  try {
+    const resp = await http.request(CODEX_ACCOUNTS_CHECK_URL, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'ChatGPT-Account-Id': chatgptAccountId,
+        Accept: 'application/json',
+        'User-Agent': 'accsw/1.0',
+      },
+      timeoutMs: 6_000,
+    });
+    if (resp.status < 200 || resp.status >= 300) return [];
+    const data = JSON.parse(resp.body) as {
+      accounts?: Record<
+        string,
+        {
+          account?: {
+            account_id?: string;
+            name?: string | null;
+            plan_type?: string;
+            structure?: string;
+            is_deactivated?: boolean;
+          };
+          entitlement?: {
+            has_active_subscription?: boolean;
+            expires_at?: string | null;
+          };
+        }
+      >;
+    };
+    if (!data?.accounts || typeof data.accounts !== 'object') return [];
+
+    const seen = new Set<string>();
+    const results: CodexWorkspaceInfo[] = [];
+    for (const [key, entry] of Object.entries(data.accounts)) {
+      if (key.trim().toLowerCase() === 'default') continue;
+      const acct = entry?.account;
+      const ent = entry?.entitlement;
+      if (!acct || acct.is_deactivated === true || acct.structure !== 'workspace') continue;
+      if (ent?.has_active_subscription === false) continue;
+
+      const accountId = (acct.account_id?.trim() || key).trim();
+      if (!accountId || accountId.toLowerCase() === 'default' || seen.has(accountId)) continue;
+
+      const plan = normalizeCodexPlanLabel(acct.plan_type);
+      if (!plan || !PAID_CODEX_WORKSPACE_PLANS.has(plan)) continue;
+
+      const name = typeof acct.name === 'string' && acct.name.trim() ? acct.name.trim() : undefined;
+      let planExpiresAt: string | undefined;
+      if (typeof ent?.expires_at === 'string' && ent.expires_at.trim()) {
+        const ms = Date.parse(ent.expires_at.trim());
+        if (Number.isFinite(ms)) planExpiresAt = new Date(ms).toISOString();
+      }
+
+      seen.add(accountId);
+      results.push({ accountId, name, plan, planExpiresAt });
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchCodexAccountNames(
   accessToken: string,
   chatgptAccountId: string,
@@ -188,6 +291,59 @@ export async function fetchCodexAccountNames(
     // non-fatal
   }
   return result;
+}
+
+export async function fetchCodexWorkspaceSeatTier(
+  accessToken: string,
+  chatgptAccountId: string,
+  chatgptUserId: string,
+  http: HttpTransport,
+): Promise<string | undefined> {
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    'ChatGPT-Account-Id': chatgptAccountId,
+    'User-Agent': 'accsw/1.0',
+  };
+  try {
+    const usersResp = await http.request(
+      `${CODEX_ACCOUNTS_URL}/${encodeURIComponent(chatgptAccountId)}/users?offset=0&limit=100`,
+      { method: 'GET', headers, timeoutMs: 5_000 },
+    );
+    if (usersResp.status >= 200 && usersResp.status < 300) {
+      const usersData = JSON.parse(usersResp.body) as {
+        items?: Array<{ id?: string; account_user_id?: string; seat_type?: string }>;
+      };
+      if (Array.isArray(usersData.items)) {
+        const match = usersData.items.find(
+          (u) => u.id === chatgptUserId || Boolean(u.account_user_id?.startsWith(`${chatgptUserId}__`)),
+        );
+        const mapped = normalizeCodexSeatTier(match?.seat_type);
+        if (mapped) return mapped;
+      }
+    }
+  } catch {
+    // non-fatal; fall back to subscription seat summary
+  }
+
+  try {
+    const subResp = await http.request(
+      `${CODEX_SUBSCRIPTIONS_URL}?account_id=${encodeURIComponent(chatgptAccountId)}`,
+      { method: 'GET', headers, timeoutMs: 5_000 },
+    );
+    if (subResp.status >= 200 && subResp.status < 300) {
+      const subData = JSON.parse(subResp.body) as {
+        assigned?: { default?: number; prolite?: number };
+      };
+      const defCount = subData.assigned?.default ?? 0;
+      const proCount = subData.assigned?.prolite ?? 0;
+      if (defCount > 0 && proCount === 0) return 'Standard';
+      if (proCount > 0 && defCount === 0) return 'Premium';
+    }
+  } catch {
+    // non-fatal
+  }
+
+  return undefined;
 }
 
 export async function consumeCodexResetCredit(

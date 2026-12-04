@@ -5,9 +5,13 @@ import { describe, expect, it } from 'vitest';
 import { type HttpTransport, MemoryOsSecurityBackend, getAccswHome } from '../../packages/core/src/index.js';
 import {
   AccountSwitchManager,
+  CLAUDE_USAGE_URL,
+  fetchClaudeUsage,
   getClaudeOAuthKeychainService,
   mapClaudePlanLabel,
+  mapClaudeSeatTier,
   mergeSharedCredentialFields,
+  parseClaudeResetCredits,
   prepareClaudeSessionDir,
   refreshClaudeWithGate,
 } from '../../packages/providers/src/index.js';
@@ -286,5 +290,167 @@ describe('ClaudeAdapter & Claude mechanics', () => {
     expect(mapClaudePlanLabel('default_claude_max_5x', undefined, 'active')).toBe('Max 5x');
     expect(mapClaudePlanLabel('default_claude_max_20x', undefined, 'active')).toBe('Ultra');
     expect(mapClaudePlanLabel('default_claude_max_5x', 'claude_team', 'canceled')).toBe('Free');
+  });
+
+  it('requests cedar_ember=1 on /api/oauth/usage and parses available, used, and paused grants', async () => {
+    const requestedUrls: string[] = [];
+    const transport = {
+      async request(url: string) {
+        requestedUrls.push(url);
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            five_hour: { utilization: 18, resets_at: '2026-11-26T12:00:00Z' },
+            seven_day: { utilization: 42, resets_at: '2026-12-01T00:00:00Z' },
+            cedar_ember: {
+              eligible: true,
+              grants: [
+                {
+                  id: 'launch-2610-fable',
+                  label: 'New model launch: one Fable reset',
+                  clears: ['fable'],
+                  resets_left: 1,
+                  usable_now: true,
+                  paused: false,
+                  ends_at: '2026-12-15T00:00:00Z',
+                },
+                {
+                  id: 'grant-used-7d',
+                  label: 'Used 7d reset',
+                  clears: ['seven_day'],
+                  resets_left: 0,
+                  usable_now: false,
+                  paused: false,
+                  ends_at: '2026-12-10T00:00:00Z',
+                },
+                {
+                  id: 'grant-paused-5h',
+                  label: 'Paused 5h reset',
+                  clears: ['five_hour'],
+                  resets_left: 2,
+                  usable_now: false,
+                  paused: true,
+                  ends_at: '2026-12-20T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        };
+      },
+    };
+
+    const credentialsRaw = JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-test-token',
+        refreshToken: 'sk-ant-ort01-test-refresh',
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    const snapshot = await fetchClaudeUsage('acct-1', credentialsRaw, transport);
+
+    expect(CLAUDE_USAGE_URL).toBe('https://api.anthropic.com/api/oauth/usage?cedar_ember=1');
+    expect(requestedUrls).toEqual(['https://api.anthropic.com/api/oauth/usage?cedar_ember=1']);
+    expect(snapshot.resetCredits).toEqual({
+      availableCount: 1,
+      cards: [
+        {
+          id: 'launch-2610-fable',
+          status: 'available',
+          expiresAt: '2026-12-15T00:00:00Z',
+          title: 'New model launch: one Fable reset',
+          resetsLeft: 1,
+          usableNow: true,
+          clears: ['fable'],
+        },
+        {
+          id: 'grant-used-7d',
+          status: 'used',
+          expiresAt: '2026-12-10T00:00:00Z',
+          title: 'Used 7d reset',
+          resetsLeft: 0,
+          usableNow: false,
+          clears: ['seven_day'],
+        },
+        {
+          id: 'grant-paused-5h',
+          status: 'paused',
+          expiresAt: '2026-12-20T00:00:00Z',
+          title: 'Paused 5h reset',
+          resetsLeft: 2,
+          usableNow: false,
+          clears: ['five_hour'],
+        },
+      ],
+    });
+  });
+
+  it('handles empty cedar_ember grants and missing cedar_ember payload', () => {
+    expect(parseClaudeResetCredits({ eligible: false, grants: [] })).toEqual({
+      availableCount: 0,
+      cards: [],
+    });
+    expect(parseClaudeResetCredits(undefined)).toBeUndefined();
+    expect(parseClaudeResetCredits(null)).toBeUndefined();
+  });
+
+  it('maps Claude Team/Enterprise seat tier cleanly and captures seatTier from profile', async () => {
+    expect(mapClaudeSeatTier('team_tier_1', 'default_claude_max_5x', 'claude_team')).toBe('Premium');
+    expect(mapClaudeSeatTier(undefined, 'default_raven', 'claude_team')).toBe('Standard');
+    expect(mapClaudeSeatTier('team_tier_0', undefined, 'claude_team')).toBe('Standard');
+    expect(mapClaudeSeatTier(undefined, 'default_claude_ai', 'claude_pro')).toBeUndefined();
+
+    const home = path.join(getAccswHome(), 'claude-seat-test');
+    const claudeDir = path.join(home, 'live-claude');
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = claudeDir;
+    await fsp.mkdir(claudeDir, { recursive: true });
+    await fsp.writeFile(path.join(claudeDir, '.credentials.json'), makeClaudeCreds('at-team', 'rt-team'));
+    await fsp.writeFile(
+      path.join(claudeDir, '.claude.json'),
+      JSON.stringify({ oauthAccount: { accountUuid: 'u-team', emailAddress: 't@org.test', organizationUuid: 'org-t' } }),
+    );
+
+    const mockHttp: HttpTransport = {
+      async request(url) {
+        if (url.includes('/profile')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              account: { uuid: 'u-team', email: 't@org.test' },
+              organization: {
+                uuid: 'org-t',
+                organization_type: 'claude_team',
+                rate_limit_tier: 'default_claude_max_5x',
+                seat_tier: 'team_tier_1',
+              },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            five_hour: { utilization: 15, resets_at: '2026-11-30T10:00:00Z' },
+            seven_day: { utilization: 40, resets_at: '2026-12-05T00:00:00Z' },
+          }),
+        };
+      },
+    };
+
+    const mgr = new AccountSwitchManager({
+      home: path.join(home, 'accsw'),
+      osSecurity: new MemoryOsSecurityBackend(),
+      http: mockHttp,
+    });
+    const rec = await mgr.captureCurrentAccount('claude');
+    expect(rec.plan).toBe('Team');
+    expect(rec.seatTier).toBe('Premium');
+
+    const state = await mgr.getState({ refresh: true, forceRefresh: true });
+    const row = state.providers.claude.accounts[0]!;
+    expect(row.usage?.plan).toBe('Team');
+    expect(row.usage?.seatTier).toBe('Premium');
   });
 });

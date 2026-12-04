@@ -33,6 +33,7 @@ import {
   renderBanner,
   renderBox,
   renderQuotaBar,
+  seatBadge,
   truncateVis,
   visibleWidth,
   wrapPlainText,
@@ -120,6 +121,59 @@ export function renderTable(
   return [headerLine, sepLine, ...bodyLines].join('\n');
 }
 
+type ResetCreditCardView = NonNullable<
+  NonNullable<NonNullable<AccountWithUsage['usage']>['resetCredits']>['cards']
+>[number];
+
+function normalizeResetKind(raw: string): string | undefined {
+  const s = raw.trim();
+  if (!s) return undefined;
+  const low = s.toLowerCase();
+  if (low === 'fable' || low.includes('fable')) return 'Fable';
+  if (low === '7d' || low === '7_day' || low === 'seven_day' || low === 'seven-day' || low.includes('seven_day') || low.includes('7d')) {
+    return '7d';
+  }
+  if (low === '5h' || low === '5_hour' || low === 'five_hour' || low === 'five-hour' || low.includes('five_hour') || low.includes('5h')) {
+    return '5h';
+  }
+  return s[0]!.toUpperCase() + s.slice(1);
+}
+
+function formatResetKinds(cards: ResetCreditCardView[] | undefined): string[] {
+  if (!cards || cards.length === 0) return [];
+  const kinds: string[] = [];
+  const seen = new Set<string>();
+  const pushKind = (label: string | undefined) => {
+    if (!label) return;
+    const key = label.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      kinds.push(label);
+    }
+  };
+
+  for (const card of cards) {
+    if (card.status !== 'available' || (card.resetsLeft ?? 1) <= 0) continue;
+    const before = kinds.length;
+    for (const c of card.clears ?? []) {
+      pushKind(normalizeResetKind(c));
+    }
+    if (kinds.length === before) {
+      const hint = `${card.title ?? ''} ${card.id ?? ''}`;
+      if (/\bfable\b/i.test(hint)) pushKind('Fable');
+      else if (/\b(?:7d|seven[_ -]?day)\b/i.test(hint)) pushKind('7d');
+      else if (/\b(?:5h|five[_ -]?hour)\b/i.test(hint)) pushKind('5h');
+    }
+  }
+  return kinds;
+}
+
+function formatPlanAndSeat(plan?: string, seatTier?: string): string {
+  const planStr = planBadge(plan);
+  const seatStr = seatBadge(seatTier);
+  return seatStr ? `${planStr} ${seatStr}` : planStr;
+}
+
 function accountFlagsAndExtras(row: AccountWithUsage): string {
   const parts: string[] = [];
   const fable = row.usage?.scopedModels?.find((s) => s.name.toLowerCase() === 'fable');
@@ -129,7 +183,9 @@ function accountFlagsAndExtras(row: AccountWithUsage): string {
   }
   const rc = row.usage?.resetCredits?.availableCount;
   if (typeof rc === 'number' && rc > 0) {
-    parts.push(fg(PALETTE.gold, `+${rc} reset`));
+    const kinds = formatResetKinds(row.usage?.resetCredits?.cards);
+    const suffix = kinds.length > 0 ? ` (${kinds.join(', ')})` : '';
+    parts.push(fg(PALETTE.gold, `+${rc} reset${suffix}`));
   }
   if (row.account.disabled) parts.push(fg(PALETTE.muted, 'disabled'));
   if (row.account.quarantined) parts.push(fg(PALETTE.err, 'relogin!', { bold: true }));
@@ -182,9 +238,8 @@ export function renderProviderRows(
   const maxAccountW = Math.max(24, Math.min(46, innerW - fixedEstimate));
 
   const tableRows: string[][] = [];
-  const groupSubLines = new Map<number, string[]>();
 
-  rows.forEach((row, idx) => {
+  rows.forEach((row) => {
     const numStr = String(row.rowNumber);
     const marker = row.active
       ? `${fg(PALETTE.gold, GLYPHS.active, { bold: true })} ${fg(PALETTE.gold, numStr, { bold: true })}`
@@ -195,9 +250,15 @@ export function renderProviderRows(
       ? gradientText(trimmedLabel, theme.accent, theme.secondary, true)
       : fg(PALETTE.text, trimmedLabel);
 
-    const plan = planBadge(row.usage?.plan || row.account.plan);
-    const fiveH = formatQuotaCell(row.usage?.fiveHour, row.usage?.stale, { barSlots });
-    const weekly = formatQuotaCell(row.usage?.weekly, row.usage?.stale, { barSlots });
+    const plan = formatPlanAndSeat(row.usage?.plan || row.account.plan, row.usage?.seatTier || row.account.seatTier);
+    const groups = row.usage?.groups ?? [];
+    const showGroupRows = groups.length > 1 || (Boolean(opts?.showAllGroups) && groups.length > 0);
+    const fiveH = showGroupRows
+      ? fg(PALETTE.dim, '—')
+      : formatQuotaCell(row.usage?.fiveHour, row.usage?.stale, { barSlots });
+    const weekly = showGroupRows
+      ? fg(PALETTE.dim, '—')
+      : formatQuotaCell(row.usage?.weekly, row.usage?.stale, { barSlots });
     const info = accountFlagsAndExtras(row);
 
     tableRows.push([
@@ -210,25 +271,26 @@ export function renderProviderRows(
       info,
     ]);
 
-    if (opts?.showAllGroups && row.usage?.groups && row.usage.groups.length > 0) {
-      const sub: string[] = [];
-      for (const g of row.usage.groups) {
-        const gName = padEndVis(fg(PALETTE.muted, `    ${GLYPHS.branch} ${truncateVis(g.name, 26)}`), 32);
-        const g5 = g.fiveHour ? formatQuotaCell(g.fiveHour, row.usage.stale, { barSlots: Math.max(0, barSlots - 1) }) : fg(PALETTE.dim, '—');
-        const g7 = g.weekly ? formatQuotaCell(g.weekly, row.usage.stale, { barSlots: Math.max(0, barSlots - 1) }) : fg(PALETTE.dim, '—');
-        sub.push(`${gName}  5h: ${padEndVis(g5, 22)}  7d: ${g7}`);
+    if (showGroupRows) {
+      const groupMaxW = Math.max(16, maxAccountW - 4);
+      for (const g of groups) {
+        const gLabel = fg(PALETTE.muted, `  ${GLYPHS.branch} ${truncateVis(g.name, groupMaxW)}`);
+        const g5 = formatQuotaCell(g.fiveHour, row.usage?.stale, { barSlots });
+        const g7 = formatQuotaCell(g.weekly, row.usage?.stale, { barSlots });
+        tableRows.push([
+          '',
+          ...(opts?.showProvider ? [''] : []),
+          gLabel,
+          '',
+          g5,
+          g7,
+          '',
+        ]);
       }
-      groupSubLines.set(idx, sub);
     }
   });
 
-  const tableLines = renderTable(headers, tableRows, { gap: 2 }).split('\n');
-  const bodyLines: string[] = [tableLines[0]!, tableLines[1]!];
-  for (let i = 0; i < rows.length; i++) {
-    bodyLines.push(tableLines[i + 2]!);
-    const subs = groupSubLines.get(i);
-    if (subs) bodyLines.push(...subs);
-  }
+  const bodyLines = renderTable(headers, tableRows, { gap: 2 }).split('\n');
 
   if (!opts?.displayName) {
     return bodyLines.join('\n');
@@ -284,12 +346,10 @@ export function renderStatusOverview(state: SystemStateSnapshot): string {
     }
 
     const label = gradientText(truncateVis(accountDisplayLabel(active.account), 54), theme.accent, theme.secondary, true);
-    const badge = planBadge(active.usage?.plan || active.account.plan);
+    const badge = formatPlanAndSeat(active.usage?.plan || active.account.plan, active.usage?.seatTier || active.account.seatTier);
     const countTag = fg(PALETTE.dim, `[${prov.accounts.length} stored]`);
     provLines.push(`${titleCol}  ${fg(PALETTE.gold, GLYPHS.active, { bold: true })} ${label}  ${badge}  ${countTag}`);
 
-    const f5 = formatQuotaCell(active.usage?.fiveHour, active.usage?.stale, { barSlots });
-    const f7 = formatQuotaCell(active.usage?.weekly, active.usage?.stale, { barSlots });
     const extras: string[] = [];
     const fable = active.usage?.scopedModels?.find((s) => s.name.toLowerCase() === 'fable');
     if (fable) extras.push(fg(quotaColor(Math.round(fable.remainingPct)), `Fable ${Math.round(fable.remainingPct)}%`));
@@ -297,9 +357,22 @@ export function renderStatusOverview(state: SystemStateSnapshot): string {
     if (typeof rc === 'number' && rc > 0) extras.push(fg(PALETTE.gold, `Reset Credits: ${rc}`));
     const extraStr = extras.length > 0 ? `   ${fg(PALETTE.dim, GLYPHS.sep)} ${extras.join(' · ')}` : '';
 
-    provLines.push(
-      `${' '.repeat(20)}${fg(PALETTE.muted, '5H')} ${padEndVis(f5, 28)}  ${fg(PALETTE.muted, '7D')} ${f7}${extraStr}`,
-    );
+    if (active.usage?.groups && active.usage.groups.length > 1) {
+      const compactSlots = Math.max(0, barSlots - 3);
+      active.usage.groups.forEach((g, idx) => {
+        const gLabel = padEndVis(fg(PALETTE.cyan, `${GLYPHS.branch} ${truncateVis(g.name, 22)}`), 24);
+        const g5 = formatQuotaCell(g.fiveHour, active.usage?.stale, { barSlots: compactSlots });
+        const g7 = formatQuotaCell(g.weekly, active.usage?.stale, { barSlots: compactSlots });
+        const tail = idx === 0 ? extraStr : '';
+        provLines.push(`    ${gLabel}  ${fg(PALETTE.muted, '5H')} ${padEndVis(g5, 22)}  ${fg(PALETTE.muted, '7D')} ${g7}${tail}`);
+      });
+    } else {
+      const f5 = formatQuotaCell(active.usage?.fiveHour, active.usage?.stale, { barSlots });
+      const f7 = formatQuotaCell(active.usage?.weekly, active.usage?.stale, { barSlots });
+      provLines.push(
+        `${' '.repeat(20)}${fg(PALETTE.muted, '5H')} ${padEndVis(f5, 28)}  ${fg(PALETTE.muted, '7D')} ${f7}${extraStr}`,
+      );
+    }
     if (pid !== ALL_PROVIDERS[ALL_PROVIDERS.length - 1]) {
       provLines.push(fg(PALETTE.dim, (isUnicodeEnabled() ? '─' : '-').repeat(width - 4)));
     }

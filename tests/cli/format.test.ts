@@ -7,7 +7,7 @@ import {
   renderStatusOverview,
   renderSwitchResult,
 } from '../../packages/cli/src/format.js';
-import { stripAnsi, visibleWidth } from '../../packages/cli/src/ui-theme.js';
+import { planBadge, seatBadge, stripAnsi, visibleWidth } from '../../packages/cli/src/ui-theme.js';
 
 function assertBoxAligned(rendered: string) {
   const lines = rendered.split('\n').filter((l) => l.trim().length > 0);
@@ -87,6 +87,32 @@ describe('CLI rainbow formatting & ANSI-aware alignment', () => {
       expect(stripAnsi(listBox)).toContain('Team');
       expect(stripAnsi(listBox)).toContain('Fable 22%');
       assertBoxAligned(listBox);
+
+      const resetBox = renderProviderRows(
+        [
+          {
+            ...claudeRows[0]!,
+            usage: {
+              ...claudeRows[0]!.usage!,
+              resetCredits: {
+                availableCount: 1,
+                cards: [
+                  {
+                    id: 'launch-2610-fable',
+                    status: 'available',
+                    resetsLeft: 1,
+                    usableNow: true,
+                    clears: ['fable'],
+                  },
+                ],
+              },
+            },
+          },
+        ],
+        { provider: 'claude', displayName: 'Claude Code', width: 140 },
+      );
+      expect(stripAnsi(resetBox)).toContain('+1 reset (Fable)');
+      assertBoxAligned(resetBox);
 
       const switchBox = renderSwitchResult({
         provider: 'claude',
@@ -174,6 +200,164 @@ describe('CLI rainbow formatting & ANSI-aware alignment', () => {
       });
       expect(stripAnsi(overview)).toContain('AI ACCOUNT SWITCH');
       expect(stripAnsi(overview)).toContain('HEALTH ALERTS');
+
+      // Free badge renders "Free" (not "-") and non-manual alias / displayName are omitted from labels
+      const freeListBox = renderProviderRows(
+        [
+          {
+            rowNumber: 1,
+            active: false,
+            account: {
+              id: 'ag_free',
+              provider: 'antigravity',
+              slot: 1,
+              email: 'freeuser@gmail.com',
+              alias: 'auto-migrated-alias',
+              displayName: 'Org Display Name',
+              authMethod: 'consumer',
+              externalIds: {},
+              plan: 'Free',
+              addedAt: '2026-11-26T00:00:00Z',
+            },
+            usage: {
+              provider: 'antigravity',
+              accountId: 'ag_free',
+              plan: 'Free',
+              fetchedAt: '2026-11-26T00:00:00Z',
+              source: 'api',
+            },
+          },
+        ],
+        { provider: 'antigravity', displayName: 'Antigravity', width: 112 },
+      );
+      const plainFree = stripAnsi(freeListBox);
+      expect(plainFree).toContain('Free');
+      expect(plainFree).toContain('freeuser@gmail.com');
+      expect(plainFree).not.toContain('auto-migrated-alias');
+      expect(plainFree).not.toContain('Org Display Name');
+      assertBoxAligned(freeListBox);
+
+      // Antigravity multi-group rows show each group's 5h & weekly quota by default without collapsing Gemini into 0%
+      const agyRows = [
+        {
+          rowNumber: 1,
+          active: true,
+          account: {
+            id: 'ag_pro',
+            provider: 'antigravity' as const,
+            slot: 1,
+            email: 'pro@gmail.com',
+            authMethod: 'consumer' as const,
+            externalIds: {},
+            plan: 'Pro',
+            addedAt: '2026-11-26T00:00:00Z',
+          },
+          usage: {
+            provider: 'antigravity' as const,
+            accountId: 'ag_pro',
+            plan: 'Pro',
+            fiveHour: { usedPct: 100, remainingPct: 0, resetsAt: '2026-11-27T12:00:00Z', group: 'Claude and GPT models' },
+            weekly: { usedPct: 100, remainingPct: 0, resetsAt: '2026-12-03T00:00:00Z', group: 'Claude and GPT models' },
+            groups: [
+              {
+                name: 'Gemini Models',
+                fiveHour: { usedPct: 15, remainingPct: 85, resetsAt: '2026-11-27T12:00:00Z', group: 'Gemini Models' },
+                weekly: { usedPct: 26, remainingPct: 74, resetsAt: '2026-12-03T00:00:00Z', group: 'Gemini Models' },
+              },
+              {
+                name: 'Claude and GPT models',
+                fiveHour: { usedPct: 100, remainingPct: 0, resetsAt: '2026-11-27T12:00:00Z', group: 'Claude and GPT models' },
+                weekly: { usedPct: 100, remainingPct: 0, resetsAt: '2026-12-03T00:00:00Z', group: 'Claude and GPT models' },
+              },
+            ],
+            fetchedAt: '2026-11-27T01:00:00Z',
+            source: 'api' as const,
+          },
+        },
+      ];
+      const agyListBox = renderProviderRows(agyRows, { provider: 'antigravity', displayName: 'Antigravity', width: 112 });
+      const plainAgyList = stripAnsi(agyListBox);
+      expect(plainAgyList).toContain('Gemini Models');
+      expect(plainAgyList).toContain('85%');
+      expect(plainAgyList).toContain('74%');
+      expect(plainAgyList).toContain('Claude and GPT models');
+      assertBoxAligned(agyListBox);
+
+      const agyOverview = stripAnsi(
+        renderStatusOverview({
+          providers: {
+            claude: { provider: 'claude', displayName: 'Claude Code', accounts: [] },
+            codex: { provider: 'codex', displayName: 'Codex / Codext', accounts: [] },
+            antigravity: { provider: 'antigravity', displayName: 'Antigravity', activeAccountId: 'ag_pro', accounts: agyRows },
+          },
+          presets: [],
+          dirMappings: [],
+          settings: {
+            offlineMode: false,
+            liveIntervalSeconds: 30,
+            claudeHeaderProbe: false,
+            claudeFableProbe: false,
+            claudeShareHistory: true,
+            autoswitch: { enabled: false, thresholdPct: 90, weeklyThresholdPct: 95, hysteresisPct: 5, cooldownMinutes: 10, strategy: 'best' },
+          },
+          alerts: [],
+        }),
+      );
+      expect(agyOverview).toContain('Gemini Models');
+      expect(agyOverview).toContain('85%');
+      expect(agyOverview).toContain('Claude and GPT models');
+
+      // Business plan pill uses the cyan team badge color and error-only quarantined Codex rows surface relogin! + err
+      const bizPill = planBadge('Business');
+      expect(bizPill).toContain('\x1b[1;38;2;10;20;34;48;2;0;212;255m');
+      expect(stripAnsi(bizPill).trim()).toBe('Business');
+
+      const premSeat = seatBadge('Premium');
+      const stdSeat = seatBadge('Standard');
+      expect(premSeat).toContain('\x1b[1;38;2;20;14;6;48;2;255;196;61m');
+      expect(stripAnsi(premSeat).trim()).toBe('Premium');
+      expect(stripAnsi(stdSeat).trim()).toBe('Standard');
+      expect(seatBadge(undefined)).toBe('');
+
+      const codexErrBox = renderProviderRows(
+        [
+          {
+            rowNumber: 1,
+            active: false,
+            account: {
+              id: 'cx_err',
+              provider: 'codex',
+              slot: 4,
+              email: 'member@company.com',
+              displayName: 'FiFi workspace',
+              authMethod: 'chatgpt',
+              externalIds: {},
+              plan: 'Business',
+              seatTier: 'Standard',
+              quarantined: true,
+              quarantineReason: 'OpenAI revoked OAuth token (re-login required)',
+              addedAt: '2026-11-28T00:00:00Z',
+            },
+            usage: {
+              provider: 'codex',
+              accountId: 'cx_err',
+              plan: 'Business',
+              seatTier: 'Standard',
+              fetchedAt: '2026-11-28T16:00:00Z',
+              source: 'cache',
+              stale: true,
+              error: 'token_revoked',
+            },
+          },
+        ],
+        { provider: 'codex', displayName: 'Codex / Codext', width: 140 },
+      );
+      const plainCodexErr = stripAnsi(codexErrBox);
+      expect(plainCodexErr).toContain('Business');
+      expect(plainCodexErr).toContain('Standard');
+      expect(plainCodexErr).toContain('relogin!');
+      expect(plainCodexErr).toContain('err:token_revoked');
+      assertBoxAligned(codexErrBox);
     } finally {
       if (prevForce === undefined) delete process.env.FORCE_COLOR;
       else process.env.FORCE_COLOR = prevForce;

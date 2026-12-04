@@ -1,6 +1,7 @@
 import {
   AccswError,
   type HttpTransport,
+  type ResetCreditCard,
   type ScopedModelWindow,
   type UsageSnapshot,
 } from '@accsw/core';
@@ -14,7 +15,7 @@ import {
 export const CLAUDE_OAUTH_TOKEN_URL = 'https://platform.claude.com/v1/oauth/token';
 export const CLAUDE_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 export const CLAUDE_OAUTH_BETA_HEADER = 'oauth-2025-04-20';
-export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
+export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage?cedar_ember=1';
 export const CLAUDE_PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
 export const CLAUDE_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -26,6 +27,7 @@ export interface ClaudeProfileInfo {
   email?: string;
   organizationUuid?: string;
   planLabel?: string;
+  seatTier?: string;
   tier?: string;
   subscriptionStatus?: string;
 }
@@ -173,6 +175,7 @@ export async function fetchClaudeProfile(
         uuid?: string;
         organization_type?: string;
         rate_limit_tier?: string;
+        seat_tier?: string;
         billing_type?: string;
       };
     };
@@ -184,18 +187,62 @@ export async function fetchClaudeProfile(
       data.organization?.organization_type,
       data.account?.subscription_status,
     );
+    const seatTier = mapClaudeSeatTier(
+      data.organization?.seat_tier,
+      data.organization?.rate_limit_tier,
+      data.organization?.organization_type,
+    );
 
     return {
       uuid,
       email: data.account?.email,
       organizationUuid: data.organization?.uuid,
       planLabel,
+      seatTier,
       tier: data.organization?.rate_limit_tier,
       subscriptionStatus: data.account?.subscription_status,
     };
   } catch {
     return null;
   }
+}
+
+export function mapClaudeSeatTier(
+  seatTier?: string,
+  rateLimitTier?: string,
+  orgType?: string,
+): string | undefined {
+  const seat = (seatTier ?? '').trim().toLowerCase();
+  const org = (orgType ?? '').trim().toLowerCase();
+  const rate = (rateLimitTier ?? '').trim().toLowerCase();
+  const isOrg =
+    org.includes('team') ||
+    org.includes('enterprise') ||
+    seat.startsWith('team_') ||
+    seat.startsWith('enterprise_');
+  if (!isOrg) return undefined;
+
+  if (
+    seat.includes('premium') ||
+    seat.includes('tier_1') ||
+    seat.includes('tier_2') ||
+    rate.includes('max_5x') ||
+    rate.includes('max_20x') ||
+    rate.includes('premium')
+  ) {
+    return 'Premium';
+  }
+  if (
+    seat.includes('standard') ||
+    seat.includes('base') ||
+    seat.includes('default') ||
+    seat.includes('tier_0') ||
+    rate === 'default_raven' ||
+    (rate.includes('team') && !rate.includes('max'))
+  ) {
+    return 'Standard';
+  }
+  return undefined;
 }
 
 export function mapClaudePlanLabel(
@@ -282,6 +329,18 @@ export async function fetchClaudeUsage(
       percent?: number;
       resets_at?: string;
     }>;
+    cedar_ember?: {
+      eligible?: boolean;
+      grants?: Array<{
+        id?: string;
+        label?: string;
+        clears?: unknown;
+        resets_left?: number | null;
+        usable_now?: boolean | null;
+        paused?: boolean | null;
+        ends_at?: string | null;
+      }>;
+    } | null;
   };
 
   const fiveHour =
@@ -315,15 +374,80 @@ export async function fetchClaudeUsage(
     }
   }
 
+  const resetCredits = parseClaudeResetCredits(body.cedar_ember);
+
   return {
     provider: 'claude',
     accountId,
     fiveHour,
     weekly,
     scopedModels: scopedModels.length > 0 ? scopedModels : undefined,
+    resetCredits,
     fetchedAt: nowIso,
     source: 'api',
   };
+}
+
+interface CedarEmberGrantPayload {
+  id?: string;
+  label?: string;
+  clears?: unknown;
+  resets_left?: number | null;
+  usable_now?: boolean | null;
+  paused?: boolean | null;
+  ends_at?: string | null;
+}
+
+interface CedarEmberPayload {
+  eligible?: boolean;
+  grants?: CedarEmberGrantPayload[];
+}
+
+export function parseClaudeResetCredits(
+  cedarEmber: CedarEmberPayload | null | undefined,
+): UsageSnapshot['resetCredits'] {
+  if (!cedarEmber || typeof cedarEmber !== 'object') {
+    return undefined;
+  }
+  const grants = Array.isArray(cedarEmber.grants) ? cedarEmber.grants : [];
+  let availableCount = 0;
+  const cards: ResetCreditCard[] = [];
+
+  for (let i = 0; i < grants.length; i++) {
+    const g = grants[i];
+    if (!g || typeof g !== 'object') continue;
+    const resetsLeft = typeof g.resets_left === 'number' && Number.isFinite(g.resets_left)
+      ? Math.max(0, Math.floor(g.resets_left))
+      : undefined;
+    const usableNow = typeof g.usable_now === 'boolean' ? g.usable_now : undefined;
+    const clears = Array.isArray(g.clears)
+      ? g.clears.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      : undefined;
+
+    let status: string;
+    if (g.paused === true) {
+      status = 'paused';
+    } else if ((resetsLeft ?? 0) <= 0) {
+      status = 'used';
+    } else if (usableNow === false) {
+      status = 'paused';
+    } else {
+      status = 'available';
+      availableCount += resetsLeft!;
+    }
+
+    cards.push({
+      id: typeof g.id === 'string' && g.id.length > 0 ? g.id : `grant-${i}`,
+      status,
+      ...(typeof g.ends_at === 'string' && g.ends_at.length > 0 ? { expiresAt: g.ends_at } : {}),
+      ...(typeof g.label === 'string' && g.label.length > 0 ? { title: g.label } : {}),
+      ...(resetsLeft !== undefined ? { resetsLeft } : {}),
+      ...(usableNow !== undefined ? { usableNow } : {}),
+      ...(clears && clears.length > 0 ? { clears } : {}),
+    });
+  }
+
+  return { availableCount, cards };
 }
 
 async function fetchClaudeUsageViaHeaderProbe(

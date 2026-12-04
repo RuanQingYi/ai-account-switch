@@ -101,6 +101,7 @@ export function AccountTable({
         <tbody>
           {rows.map((row) => {
             const { account, active, usage } = row;
+            const manualAlias = account.aliasManual ? account.alias : undefined;
             const isEditing = editingAlias?.id === `${account.provider}:${account.id}`;
             const hasCredits =
               account.provider === 'codex' &&
@@ -119,7 +120,7 @@ export function AccountTable({
                           background: active ? providerAccent(account.provider) : 'var(--border-hairline)',
                         }}
                       />
-                      <span>{account.alias || account.email}</span>
+                      <span>{manualAlias || account.email}</span>
                       {active && (
                         <span
                           className="text-[11px] px-1.5 py-0.5 rounded font-medium"
@@ -134,10 +135,14 @@ export function AccountTable({
                       )}
                     </div>
                     <div className="text-xs font-normal" style={{ color: 'var(--ink-muted)' }}>
-                      {account.alias ? account.email : account.displayName || account.id}
+                      {manualAlias ? account.email : account.id}
+                      {account.displayName &&
+                      account.displayName !== (manualAlias || account.email)
+                        ? ` · ${account.displayName}`
+                        : ''}
                       {account.externalIds.projectId ? ` [${account.externalIds.projectId}]` : ''}
                     </div>
-                    {usage?.groups && usage.groups.length > 0 && (
+                    {usage?.groups && usage.groups.length === 1 && (
                       <div className="flex flex-wrap gap-1 pt-0.5">
                         {usage.groups.map((g) => (
                           <span
@@ -162,21 +167,74 @@ export function AccountTable({
                 </td>
 
                 <td data-label="Plan">
-                  <span className="text-xs">{usage?.plan || account.plan || '-'}</span>
+                  <div className="flex flex-wrap items-center gap-1 text-xs">
+                    <span>{usage?.plan || account.plan || '-'}</span>
+                    {(usage?.seatTier || account.seatTier) && (
+                      <span
+                        className="text-[11px] px-1.5 py-0.5 rounded font-medium border"
+                        style={
+                          (usage?.seatTier || account.seatTier)?.toLowerCase() === 'premium'
+                            ? {
+                                borderColor: 'var(--health-warn)',
+                                color: 'var(--health-warn)',
+                                background: 'var(--bg-canvas)',
+                              }
+                            : {
+                                borderColor: 'var(--border-hairline)',
+                                color: 'var(--ink-muted)',
+                                background: 'var(--bg-canvas)',
+                              }
+                        }
+                      >
+                        {usage?.seatTier || account.seatTier}
+                      </span>
+                    )}
+                  </div>
                 </td>
 
                 <td data-label="5H Quota">
-                  <QuotaMeter win={usage?.fiveHour} stale={usage?.stale} nowMs={nowMs} />
+                  {usage?.groups && usage.groups.length > 1 ? (
+                    <div className="flex flex-col gap-2">
+                      {usage.groups.map((g) => (
+                        <div key={g.name} className="flex flex-col gap-0.5">
+                          <span className="text-[11px] font-medium" style={{ color: 'var(--ink-muted)' }}>
+                            {g.name}
+                          </span>
+                          <QuotaMeter win={g.fiveHour} stale={usage.stale} nowMs={nowMs} />
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <QuotaMeter win={usage?.fiveHour} stale={usage?.stale} nowMs={nowMs} />
+                  )}
                 </td>
 
                 <td data-label="Weekly Quota">
-                  <QuotaMeter win={usage?.weekly} stale={usage?.stale} nowMs={nowMs} />
+                  {usage?.groups && usage.groups.length > 1 ? (
+                    <div className="flex flex-col gap-2">
+                      {usage.groups.map((g) => (
+                        <div key={g.name} className="flex flex-col gap-0.5">
+                          <span className="text-[11px] font-medium" style={{ color: 'var(--ink-muted)' }}>
+                            {g.name}
+                          </span>
+                          <QuotaMeter win={g.weekly} stale={usage.stale} nowMs={nowMs} />
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <QuotaMeter win={usage?.weekly} stale={usage?.stale} nowMs={nowMs} />
+                  )}
                 </td>
 
                 <td data-label="Status">
                   <div className="flex flex-wrap gap-1 text-xs">
                     {account.quarantined && (
-                      <span style={{ color: 'var(--health-crit)' }}>re-login needed</span>
+                      <span
+                        title={account.quarantineReason}
+                        style={{ color: 'var(--health-crit)' }}
+                      >
+                        re-login needed
+                      </span>
                     )}
                     {account.disabled && (
                       <span style={{ color: 'var(--health-warn)' }}>disabled</span>
@@ -274,7 +332,7 @@ export function AccountTable({
                         onClick={() =>
                           setEditingAlias({
                             id: `${account.provider}:${account.id}`,
-                            value: account.alias ?? '',
+                            value: manualAlias ?? '',
                           })
                         }
                         className="px-2 py-1 text-xs rounded border cursor-pointer"

@@ -267,14 +267,23 @@ export function planBadge(plan?: string): string {
   if (!raw || raw === '-') return fg(PALETTE.dim, '-');
   const low = raw.toLowerCase();
   if (low.includes('ultra')) return pill(raw.toUpperCase(), [199, 125, 255], [15, 10, 30]);
-  if (low.includes('team')) return pill(raw, [0, 212, 255], [10, 20, 34]);
+  if (low.includes('team') || low.includes('business')) return pill(raw, [0, 212, 255], [10, 20, 34]);
   if (low.includes('enterprise')) return pill(raw, [94, 132, 255], [255, 255, 255]);
   if (low.includes('max')) return pill(raw, [255, 159, 28], [20, 14, 8]);
   if (low.includes('pro')) return pill(raw, [46, 229, 157], [10, 24, 18]);
   if (low.includes('plus')) return pill(raw, [104, 186, 255], [10, 18, 30]);
   if (low.includes('gcp')) return pill(raw, [255, 215, 79], [20, 16, 6]);
-  if (low.includes('free')) return fg(PALETTE.muted, raw);
+  if (low.includes('free')) return pill('Free', [68, 76, 94], [220, 226, 240]);
   return fg(PALETTE.text, raw);
+}
+
+export function seatBadge(seatTier?: string): string {
+  const raw = (seatTier || '').trim();
+  if (!raw) return '';
+  const low = raw.toLowerCase();
+  if (low.includes('premium')) return pill('Premium', [255, 196, 61], [20, 14, 6]);
+  if (low.includes('standard')) return pill('Standard', [100, 116, 145], [236, 240, 248]);
+  return pill(raw, [100, 116, 145], [236, 240, 248]);
 }
 
 export interface BoxOptions {

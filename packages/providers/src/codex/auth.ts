@@ -20,8 +20,12 @@ export interface ParsedCodexAuth {
   accessToken?: string;
   refreshToken?: string;
   idToken?: string;
+  sessionId?: string;
   chatgptUserId?: string;
   chatgptAccountId?: string;
+  idTokenAccountId?: string;
+  accessTokenAccountId?: string;
+  accessTokenPlan?: string;
   recordKey?: string;
   plan?: string;
   planExpiresAt?: string;
@@ -119,9 +123,13 @@ export function parseCodexAuthJson(rawJson: string): ParsedCodexAuth {
     throw new AccswError('credential_error', 'Codex id_token missing chatgpt_user_id');
   }
 
+  const idTokenAccountId =
+    typeof authClaims.chatgpt_account_id === 'string' && authClaims.chatgpt_account_id.trim()
+      ? authClaims.chatgpt_account_id.trim()
+      : undefined;
   let chatgptAccountId = tokenAccountId;
-  if (!chatgptAccountId && typeof authClaims.chatgpt_account_id === 'string') {
-    chatgptAccountId = authClaims.chatgpt_account_id.trim();
+  if (!chatgptAccountId && idTokenAccountId) {
+    chatgptAccountId = idTokenAccountId;
   }
   if (!chatgptAccountId && Array.isArray(authClaims.organizations)) {
     const orgs = authClaims.organizations as Array<{ id?: string; is_default?: boolean }>;
@@ -134,9 +142,24 @@ export function parseCodexAuthJson(rawJson: string): ParsedCodexAuth {
   }
 
   let accessTokenExpiresAt: string | undefined;
+  let sessionId: string | undefined;
+  let accessTokenAccountId: string | undefined;
+  let accessTokenPlan: string | undefined;
   try {
     const atClaims = decodeJwtPayload(accessToken);
     accessTokenExpiresAt = parseTimestampClaim(atClaims.exp);
+    if (typeof atClaims.session_id === 'string' && atClaims.session_id.trim()) {
+      sessionId = atClaims.session_id.trim();
+    }
+    const atAuth = atClaims['https://api.openai.com/auth'] as Record<string, unknown> | undefined;
+    if (atAuth && typeof atAuth === 'object') {
+      if (typeof atAuth.chatgpt_account_id === 'string' && atAuth.chatgpt_account_id.trim()) {
+        accessTokenAccountId = atAuth.chatgpt_account_id.trim();
+      }
+      if (typeof atAuth.chatgpt_plan_type === 'string') {
+        accessTokenPlan = normalizeCodexPlanLabel(atAuth.chatgpt_plan_type);
+      }
+    }
   } catch {
     accessTokenExpiresAt = undefined;
   }
@@ -147,8 +170,12 @@ export function parseCodexAuthJson(rawJson: string): ParsedCodexAuth {
     accessToken,
     refreshToken,
     idToken,
+    sessionId,
     chatgptUserId,
     chatgptAccountId,
+    idTokenAccountId,
+    accessTokenAccountId,
+    accessTokenPlan,
     recordKey: `${chatgptUserId}::${chatgptAccountId}`,
     plan: normalizeCodexPlanLabel(
       typeof authClaims.chatgpt_plan_type === 'string' ? authClaims.chatgpt_plan_type : undefined,
@@ -229,4 +256,102 @@ export function convertStandardCodexAuthToCpaJson(authRaw: string): string {
     ...(obj.last_refresh ? { last_refresh: obj.last_refresh } : {}),
   };
   return `${JSON.stringify(cpa, null, 2)}\n`;
+}
+
+export function isCodexBusinessPinnedToken(parsed: ParsedCodexAuth): boolean {
+  return parsed.plan === 'Business' || parsed.accessTokenPlan === 'Business';
+}
+
+export function normalizeCodexSeatTier(raw?: string): string | undefined {
+  const v = raw?.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === 'default' || v === 'standard') return 'Standard';
+  if (v === 'prolite' || v === 'premium' || v === 'pro') return 'Premium';
+  return undefined;
+}
+
+export function retargetCodexAuthWorkspace(sourceAuthRaw: string, targetChatgptAccountId: string): string {
+  const targetId = targetChatgptAccountId.trim();
+  if (!targetId) {
+    throw new AccswError('credential_error', 'Target chatgpt_account_id is empty');
+  }
+  const parsed = parseCodexAuthJson(sourceAuthRaw);
+  if (parsed.authMode !== 'chatgpt') {
+    throw new AccswError('credential_error', 'Only ChatGPT OAuth tokens can be retargeted across workspaces');
+  }
+  const obj = JSON.parse(sourceAuthRaw) as Record<string, unknown>;
+  const rawTokens = obj.tokens as Record<string, unknown>;
+  return `${JSON.stringify(
+    {
+      ...obj,
+      tokens: {
+        ...rawTokens,
+        account_id: targetId,
+      },
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+export interface CodexLiveReconcileResult {
+  payloadSerialized: string;
+  retargetedLive: boolean;
+}
+
+export function reconcileRefreshedCodexLiveAuth(opts: {
+  expectedUserId?: string;
+  expectedAccountId?: string;
+  expectedRecordKey?: string;
+  vaultPayloadSerialized: string;
+  livePayloadSerialized: string;
+}): CodexLiveReconcileResult | null {
+  const {
+    expectedUserId,
+    expectedAccountId,
+    expectedRecordKey,
+    vaultPayloadSerialized,
+    livePayloadSerialized,
+  } = opts;
+  if (!livePayloadSerialized || livePayloadSerialized === vaultPayloadSerialized) return null;
+
+  let liveParsed: ParsedCodexAuth;
+  let vaultParsed: ParsedCodexAuth;
+  try {
+    liveParsed = parseCodexAuthJson(livePayloadSerialized);
+    vaultParsed = parseCodexAuthJson(vaultPayloadSerialized);
+  } catch {
+    return null;
+  }
+
+  if (liveParsed.authMode !== 'chatgpt' || vaultParsed.authMode !== 'chatgpt') return null;
+
+  const liveExp = liveParsed.accessTokenExpiresAt ? Date.parse(liveParsed.accessTokenExpiresAt) : 0;
+  const vaultExp = vaultParsed.accessTokenExpiresAt ? Date.parse(vaultParsed.accessTokenExpiresAt) : 0;
+  if (vaultExp > 0 && liveExp > 0 && liveExp < vaultExp) return null;
+
+  if (expectedRecordKey && liveParsed.recordKey === expectedRecordKey) {
+    return { payloadSerialized: livePayloadSerialized, retargetedLive: false };
+  }
+
+  const tokenRefreshed =
+    liveExp > vaultExp || (liveExp === vaultExp && liveParsed.accessToken !== vaultParsed.accessToken);
+  if (
+    expectedUserId &&
+    expectedAccountId &&
+    liveParsed.chatgptUserId === expectedUserId &&
+    liveParsed.chatgptAccountId !== expectedAccountId &&
+    !isCodexBusinessPinnedToken(liveParsed) &&
+    !isCodexBusinessPinnedToken(vaultParsed) &&
+    Boolean(liveParsed.sessionId) &&
+    liveParsed.sessionId === vaultParsed.sessionId &&
+    tokenRefreshed
+  ) {
+    return {
+      payloadSerialized: retargetCodexAuthWorkspace(livePayloadSerialized, expectedAccountId),
+      retargetedLive: true,
+    };
+  }
+
+  return null;
 }
