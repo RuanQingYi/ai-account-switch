@@ -17,7 +17,7 @@ export const AGY_FALLBACK_PROJECT_ID = 'default-cli-project';
 export function buildAgyUserAgent(): string {
   const arch = os.arch() === 'x64' ? 'amd64' : os.arch();
   const osType = process.platform === 'win32' ? 'windows' : process.platform;
-  return `antigravity/cli/1.5.16 (accsw/1.0.0; os_type=${osType}; arch=${arch}; auth_method=consumer)`;
+  return `antigravity/cli/1.5.16 (accsw/1.1.0; os_type=${osType}; arch=${arch}; auth_method=consumer)`;
 }
 
 export async function resolveDefaultAgyProjectId(): Promise<string> {

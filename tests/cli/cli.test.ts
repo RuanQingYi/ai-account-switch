@@ -94,6 +94,9 @@ describe('@accsw/cli e2e', () => {
     const docOut = await runCli(['doctor', '--json']);
     expect(JSON.parse(docOut.stdout).data.checks.length).toBeGreaterThan(0);
 
+    const verOut = await runCli(['--version']);
+    expect(verOut.stdout.trim()).toBe('1.1.0');
+
     const compOut = await runCli(['completion', 'pwsh']);
     expect(compOut.stdout).toContain('Register-ArgumentCompleter');
   });
