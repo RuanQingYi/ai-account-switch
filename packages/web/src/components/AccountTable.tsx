@@ -3,6 +3,7 @@ import {
   type AccountWithUsage,
   type ProviderId,
   type QuotaWindow,
+  describeQuotaDecision,
   formatCountdown,
 } from '../api/client.js';
 
@@ -227,24 +228,53 @@ export function AccountTable({
                 </td>
 
                 <td data-label="Status">
-                  <div className="flex flex-wrap gap-1 text-xs">
-                    {account.quarantined && (
-                      <span
-                        title={account.quarantineReason}
-                        style={{ color: 'var(--health-crit)' }}
-                      >
-                        re-login needed
-                      </span>
-                    )}
-                    {account.disabled && (
-                      <span style={{ color: 'var(--health-warn)' }}>disabled</span>
-                    )}
-                    {usage?.error && !account.quarantined && (
-                      <span style={{ color: 'var(--ink-muted)' }}>{usage.error}</span>
-                    )}
-                    {!account.quarantined && !account.disabled && !usage?.error && (
-                      <span style={{ color: 'var(--ink-muted)' }}>{account.authMethod}</span>
-                    )}
+                  <div className="flex flex-col gap-1 text-xs">
+                    {(() => {
+                      const decisionView = describeQuotaDecision(row.quotaDecision, nowMs);
+                      if (!decisionView) return null;
+                      const decColor =
+                        decisionView.status === 'ready'
+                          ? 'var(--health-ok)'
+                          : decisionView.status === 'wait'
+                            ? 'var(--health-crit)'
+                            : 'var(--health-warn)';
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className="text-[11px] px-1.5 py-0.5 rounded font-medium border uppercase"
+                            style={{
+                              borderColor: decColor,
+                              color: decColor,
+                              background: 'var(--bg-canvas)',
+                            }}
+                          >
+                            {decisionView.label}
+                          </span>
+                          {decisionView.detail && (
+                            <span style={{ color: 'var(--ink-muted)' }}>{decisionView.detail}</span>
+                          )}
+                        </div>
+                      );
+                    })()}
+                    <div className="flex flex-wrap gap-1">
+                      {account.quarantined && (
+                        <span
+                          title={account.quarantineReason}
+                          style={{ color: 'var(--health-crit)' }}
+                        >
+                          re-login needed
+                        </span>
+                      )}
+                      {account.disabled && (
+                        <span style={{ color: 'var(--health-warn)' }}>disabled</span>
+                      )}
+                      {usage?.error && !account.quarantined && (
+                        <span style={{ color: 'var(--ink-muted)' }}>{usage.error}</span>
+                      )}
+                      {!account.quarantined && !account.disabled && !usage?.error && !row.quotaDecision && (
+                        <span style={{ color: 'var(--ink-muted)' }}>{account.authMethod}</span>
+                      )}
+                    </div>
                   </div>
                 </td>
 

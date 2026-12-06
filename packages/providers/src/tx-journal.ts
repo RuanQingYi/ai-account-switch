@@ -97,6 +97,7 @@ export interface SessionSyncTxJournal {
   accountId: string;
   sessionDir: string;
   targetFingerprint: string;
+  expectedVaultFingerprint?: string;
   expectedRecordKey?: string;
   phase: SessionSyncTxPhase;
   startedAt: string;
@@ -216,6 +217,7 @@ const SessionSyncTxV1Schema = z
     accountId: z.string().min(1).max(256),
     sessionDir: z.string().min(1).max(1024),
     targetFingerprint: z.string().min(8).max(128),
+    expectedVaultFingerprint: z.string().min(8).max(128).optional(),
     expectedRecordKey: z.string().min(1).max(256).optional(),
     phase: z.enum(['syncing_vault', 'updating_manifest', 'needs_recovery']),
     startedAt: IsoTimestampSchema,

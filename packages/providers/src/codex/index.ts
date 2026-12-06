@@ -26,7 +26,7 @@ import {
   parseCodexAuthJson,
   reconcileRefreshedCodexLiveAuth,
 } from './auth.js';
-import { coordinateCodexDaemon, launchCodexSession } from './daemon.js';
+import { type CodexSessionAdoptRequest, coordinateCodexDaemon, launchCodexSession } from './daemon.js';
 import { readLocalCodexRolloutUsage } from './rollout.js';
 
 export class CodexAdapter implements ProviderAdapter {
@@ -324,7 +324,7 @@ export class CodexAdapter implements ProviderAdapter {
     opts?: {
       executable?: string;
       resolveConflict?: 'session' | 'vault';
-      adoptSessionToVault?: (sessionAuthRaw: string, sessionFingerprint: string) => Promise<void>;
+      adoptSessionToVault?: (req: CodexSessionAdoptRequest) => Promise<void>;
     },
   ): Promise<number> {
     return launchCodexSession({

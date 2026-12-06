@@ -66,6 +66,11 @@ import {
 import { fetchCodexPaidWorkspaces, fetchCodexWorkspaceSeatTier } from './codex/api.js';
 import {
   coordinateCodexDaemon,
+  getCodexSessionLockPath,
+  isCodexAuthStrictlyNewer,
+  readCodexSessionAuthFile,
+  readCodexSessionManifest,
+  registerCodexSessionPidInDir,
   writeCodexSessionManifest,
 } from './codex/daemon.js';
 import { CodexAdapter } from './codex/index.js';
@@ -2477,7 +2482,9 @@ export class AccountSwitchManager {
       strictIsolation?: boolean;
       resolveConflict?: 'session' | 'vault';
       executable?: string;
+      onBeforeAdoptCoordinator?: () => Promise<void> | void;
       onBeforeVaultAdopt?: () => Promise<void> | void;
+      onBeforeManifestUpdate?: () => Promise<void> | void;
     },
   ): Promise<number> {
     await this.assertNoBlockingJournal([provider, 'import', 'preset', 'session'], {
@@ -2515,60 +2522,180 @@ export class AccountSwitchManager {
       return await this.codex.launchSession(acc, payload, args, {
         executable: opts?.executable,
         resolveConflict: opts?.resolveConflict,
-        adoptSessionToVault: async (sessionAuthRaw, sessionFingerprint) => {
-          const sessionDir = getAccountSessionDir(this.home, 'codex', acc.id);
+        adoptSessionToVault: async (req) => {
+          await opts?.onBeforeAdoptCoordinator?.();
           await this.coordinator.runExclusive(async (guard) => {
-            guard.assertActive();
-            await this.assertNoBlockingJournal(['codex', 'import', 'preset', 'session'], {
-              allowValidPendingForce: false,
-              context: 'Codex session credential sync',
-              targetProvider: 'codex',
-            });
+            await withFileLock(getCodexSessionLockPath(this.home, acc.id), async () => {
+              guard.assertActive();
+              await this.assertNoBlockingJournal(['codex', 'import', 'preset', 'session'], {
+                allowValidPendingForce: false,
+                context: 'Codex session credential sync',
+                targetProvider: 'codex',
+              });
 
-            const sessionTx: SessionSyncTxJournal = {
-              schemaVersion: 1,
-              txId: crypto.randomUUID(),
-              kind: 'session_sync',
-              provider: 'session',
-              targetProvider: 'codex',
-              accountId: acc.id,
-              sessionDir,
-              targetFingerprint: sessionFingerprint,
-              ...(acc.externalIds.recordKey ? { expectedRecordKey: acc.externalIds.recordKey } : {}),
-              phase: 'syncing_vault',
-              startedAt: new Date().toISOString(),
-            };
-            await createTxJournalIfAbsent(this.home, sessionTx);
-
-            try {
-              await opts?.onBeforeVaultAdopt?.();
-              await this.vault.saveSecret('codex', acc.id, sessionAuthRaw);
-              const readback = await this.vault.loadSecret('codex', acc.id);
-              if (!readback || sha256Hex(readback) !== sessionFingerprint) {
+              const latestReg = await this.registry.load();
+              const currentAcc = latestReg.accounts.find(
+                (a) => a.provider === 'codex' && a.id === acc.id,
+              );
+              if (!currentAcc) {
                 throw new AccswError(
-                  'credential_write_failed',
-                  `Vault readback verification failed during Codex session sync for ${acc.id}`,
+                  'state_conflict',
+                  `Codex account ${acc.id} was removed before session credential sync; kept session copy untouched.`,
+                );
+              }
+              if (
+                (req.expectedRecordKey &&
+                  currentAcc.externalIds.recordKey !== req.expectedRecordKey) ||
+                (req.expectedAccountId &&
+                  currentAcc.externalIds.chatgptAccountId !== req.expectedAccountId)
+              ) {
+                throw new AccswError(
+                  'state_conflict',
+                  `Codex account ${acc.id} workspace/identity changed before session sync; kept both copies untouched.`,
                 );
               }
 
-              sessionTx.phase = 'updating_manifest';
-              await updateTxJournalIfOwned(this.home, 'session', sessionTx.txId, sessionTx);
+              const currentVaultRaw = await this.vault.loadSecret('codex', acc.id);
+              if (!currentVaultRaw) {
+                throw new AccswError(
+                  'state_conflict',
+                  `Vault credential for ${acc.id} is missing during session sync; kept session copy untouched.`,
+                );
+              }
+              const currentVaultFp = sha256Hex(currentVaultRaw);
 
-              await this.usageStore.invalidateCredential('codex', acc.id, sessionFingerprint);
-              const regLatest = await this.registry.load();
-              await this.propagateCodexTokenToSiblings(regLatest, acc, sessionAuthRaw).catch(
-                () => {},
-              );
+              const sessionAuthPath = path.join(req.sessionHome, 'auth.json');
+              const latestSessionRead = await readCodexSessionAuthFile(sessionAuthPath);
+              if (latestSessionRead.status === 'error') {
+                throw new AccswError(
+                  'credential_error',
+                  `Failed to re-read isolated Codex session auth.json (${latestSessionRead.code ?? 'IO_ERROR'}) during session adopt: ${latestSessionRead.message}`,
+                  { cause: latestSessionRead.cause },
+                );
+              }
+              if (
+                latestSessionRead.status === 'missing' ||
+                sha256Hex(latestSessionRead.raw) !== req.sessionFingerprint
+              ) {
+                throw new AccswError(
+                  'state_conflict',
+                  `Isolated Codex session auth.json for ${acc.id} changed before commit; aborted vault adopt.`,
+                );
+              }
 
-              await clearTxJournalIfOwned(this.home, 'session', sessionTx.txId);
-            } catch (err) {
-              sessionTx.phase = 'needs_recovery';
-              sessionTx.error = redactSecrets(err instanceof Error ? err.message : String(err));
-              await updateTxJournalIfOwned(this.home, 'session', sessionTx.txId, sessionTx).catch(
-                () => {},
-              );
-              throw err;
-            }
+              const sessionParsed = parseCodexAuthJson(req.sessionAuthRaw);
+              const targetRecordKey = currentAcc.externalIds.recordKey;
+              const sessionMatchesCurrentAcc =
+                !targetRecordKey ||
+                sessionParsed.authMode === 'apikey' ||
+                sessionParsed.recordKey === targetRecordKey;
+              if (!sessionMatchesCurrentAcc) {
+                throw new AccswError(
+                  'state_conflict',
+                  `Codex session credential identity does not match current account ${acc.id}; kept both copies untouched.`,
+                );
+              }
+
+              const writeManifestAndPid = async () => {
+                await writeCodexSessionManifest(req.sessionHome, {
+                  schemaVersion: 1,
+                  provider: 'codex',
+                  accountId: acc.id,
+                  ...(currentAcc.externalIds.recordKey
+                    ? { recordKey: currentAcc.externalIds.recordKey }
+                    : {}),
+                  ...(sessionParsed.chatgptUserId
+                    ? { chatgptUserId: sessionParsed.chatgptUserId }
+                    : currentAcc.externalIds.chatgptUserId
+                      ? { chatgptUserId: currentAcc.externalIds.chatgptUserId }
+                      : {}),
+                  ...(sessionParsed.chatgptAccountId
+                    ? { chatgptAccountId: sessionParsed.chatgptAccountId }
+                    : currentAcc.externalIds.chatgptAccountId
+                      ? { chatgptAccountId: currentAcc.externalIds.chatgptAccountId }
+                      : {}),
+                  lastSyncedFingerprint: req.sessionFingerprint,
+                  ...(req.sessionExpMs !== undefined && Number.isFinite(req.sessionExpMs)
+                    ? { lastSyncedAccessExpMs: req.sessionExpMs }
+                    : {}),
+                  updatedAt: new Date().toISOString(),
+                });
+                if (req.registerOwnerPid !== undefined) {
+                  await registerCodexSessionPidInDir(req.sessionHome, req.registerOwnerPid);
+                }
+              };
+
+              if (currentVaultFp === req.sessionFingerprint) {
+                // Concurrent operation already wrote the exact target credential; sync idempotently without rewriting vault.
+                await writeManifestAndPid();
+                return;
+              }
+
+              if (currentVaultFp !== req.expectedVaultFingerprint) {
+                throw new AccswError(
+                  'state_conflict',
+                  `Vault credential for ${acc.id} was updated concurrently before session sync commit; preserved vault and session copies untouched.`,
+                  {
+                    hint: 'Re-run launch/reconcile to evaluate against the updated vault credential.',
+                  },
+                );
+              }
+
+              const sessionTx: SessionSyncTxJournal = {
+                schemaVersion: 1,
+                txId: crypto.randomUUID(),
+                kind: 'session_sync',
+                provider: 'session',
+                targetProvider: 'codex',
+                accountId: acc.id,
+                sessionDir: req.sessionHome,
+                targetFingerprint: req.sessionFingerprint,
+                expectedVaultFingerprint: currentVaultFp,
+                ...(currentAcc.externalIds.recordKey
+                  ? { expectedRecordKey: currentAcc.externalIds.recordKey }
+                  : {}),
+                phase: 'syncing_vault',
+                startedAt: new Date().toISOString(),
+              };
+              await createTxJournalIfAbsent(this.home, sessionTx);
+
+              try {
+                await opts?.onBeforeVaultAdopt?.();
+                await this.vault.saveSecret('codex', acc.id, req.sessionAuthRaw);
+                const readback = await this.vault.loadSecret('codex', acc.id);
+                if (!readback || sha256Hex(readback) !== req.sessionFingerprint) {
+                  throw new AccswError(
+                    'credential_write_failed',
+                    `Vault readback verification failed during Codex session sync for ${acc.id}`,
+                  );
+                }
+
+                sessionTx.phase = 'updating_manifest';
+                await updateTxJournalIfOwned(this.home, 'session', sessionTx.txId, sessionTx);
+                await opts?.onBeforeManifestUpdate?.();
+
+                await this.usageStore.invalidateCredential(
+                  'codex',
+                  acc.id,
+                  req.sessionFingerprint,
+                );
+                await this.propagateCodexTokenToSiblings(
+                  latestReg,
+                  currentAcc,
+                  req.sessionAuthRaw,
+                ).catch(() => {});
+
+                await writeManifestAndPid();
+                await clearTxJournalIfOwned(this.home, 'session', sessionTx.txId);
+              } catch (err) {
+                sessionTx.phase = 'needs_recovery';
+                sessionTx.error = redactSecrets(err instanceof Error ? err.message : String(err));
+                await updateTxJournalIfOwned(this.home, 'session', sessionTx.txId, sessionTx).catch(
+                  () => {},
+                );
+                throw err;
+              }
+            });
           });
         },
       });
@@ -3601,110 +3728,230 @@ export class AccountSwitchManager {
       };
     }
 
-    const existingVaultRaw = await this.vault
-      .loadSecret(tx.targetProvider, tx.accountId)
-      .catch(() => null);
-    const vaultAlreadyMatches =
-      existingVaultRaw !== null && sha256Hex(existingVaultRaw) === tx.targetFingerprint;
+    const executeReconcile = async (): Promise<RepairAction> => {
+      const reg = await this.registry.load();
+      const targetAcc = reg.accounts.find(
+        (a) => a.provider === tx.targetProvider && a.id === tx.accountId,
+      );
+      if (!targetAcc) {
+        return {
+          kind: 'reconcile_session',
+          target: tx.accountId,
+          txId: tx.txId,
+          status: dryRun ? 'skipped' : 'failed',
+          detail: `Target ${tx.targetProvider} account ${tx.accountId} no longer exists in registry; left journal intact.`,
+        };
+      }
+      if (tx.expectedRecordKey && targetAcc.externalIds.recordKey !== tx.expectedRecordKey) {
+        return {
+          kind: 'reconcile_session',
+          target: tx.accountId,
+          txId: tx.txId,
+          status: dryRun ? 'skipped' : 'failed',
+          detail: `Target account ${tx.accountId} recordKey changed; refusing overwrite and keeping journal intact.`,
+        };
+      }
 
-    const sessionAuthPath = path.join(tx.sessionDir, 'auth.json');
-    const sessionAuthRaw = await fsp.readFile(sessionAuthPath, 'utf8').catch(() => null);
-    let sessionValidAndMatches = false;
-    let sessionExpMs: number | undefined;
-    let parsedUserId: string | undefined;
-    let parsedWorkspaceId: string | undefined;
-    if (sessionAuthRaw && sha256Hex(sessionAuthRaw) === tx.targetFingerprint) {
+      let existingVaultRaw: string | null;
       try {
-        const parsed = parseCodexAuthJson(sessionAuthRaw);
-        const idOk =
-          !tx.expectedRecordKey ||
-          parsed.recordKey === tx.expectedRecordKey ||
-          parsed.authMode === 'apikey';
-        if (idOk) {
-          sessionValidAndMatches = true;
-          parsedUserId = parsed.chatgptUserId;
-          parsedWorkspaceId = parsed.chatgptAccountId;
-          const exp = parsed.accessTokenExpiresAt
-            ? Date.parse(parsed.accessTokenExpiresAt)
+        existingVaultRaw = await this.vault.loadSecret(tx.targetProvider, tx.accountId);
+      } catch (vaultErr) {
+        return {
+          kind: 'reconcile_session',
+          target: tx.accountId,
+          txId: tx.txId,
+          status: 'failed',
+          detail: `Vault read failed during session sync recovery (${redactSecrets(vaultErr instanceof Error ? vaultErr.message : String(vaultErr))}); left journal intact.`,
+        };
+      }
+
+      const currentVaultFp = existingVaultRaw !== null ? sha256Hex(existingVaultRaw) : null;
+      const vaultAlreadyMatches = currentVaultFp === tx.targetFingerprint;
+
+      const sessionAuthPath = path.join(tx.sessionDir, 'auth.json');
+      const authRead = await readCodexSessionAuthFile(sessionAuthPath);
+      const sessionAuthRaw = authRead.status === 'present' ? authRead.raw : null;
+
+      let sessionValidAndMatches = false;
+      let sessionExpMs: number | undefined;
+      let parsedUserId: string | undefined;
+      let parsedWorkspaceId: string | undefined;
+      if (sessionAuthRaw && sha256Hex(sessionAuthRaw) === tx.targetFingerprint) {
+        try {
+          const parsed = parseCodexAuthJson(sessionAuthRaw);
+          const idOk =
+            !tx.expectedRecordKey ||
+            parsed.recordKey === tx.expectedRecordKey ||
+            parsed.authMode === 'apikey';
+          if (idOk) {
+            sessionValidAndMatches = true;
+            parsedUserId = parsed.chatgptUserId;
+            parsedWorkspaceId = parsed.chatgptAccountId;
+            const exp = parsed.accessTokenExpiresAt
+              ? Date.parse(parsed.accessTokenExpiresAt)
+              : Number.NaN;
+            if (Number.isFinite(exp)) sessionExpMs = exp;
+          }
+        } catch {
+          sessionValidAndMatches = false;
+        }
+      }
+
+      if (!vaultAlreadyMatches && authRead.status === 'error') {
+        return {
+          kind: 'reconcile_session',
+          target: tx.accountId,
+          txId: tx.txId,
+          status: 'failed',
+          detail: `Reading session auth.json failed (${authRead.code ?? 'IO_ERROR'}): ${redactSecrets(authRead.message)}; left journal intact.`,
+        };
+      }
+
+      if (!vaultAlreadyMatches && !sessionValidAndMatches) {
+        return {
+          kind: 'reconcile_session',
+          target: tx.accountId,
+          txId: tx.txId,
+          status: 'failed',
+          detail: `Interrupted session sync ${tx.txId} for ${tx.accountId} cannot verify source session auth.json; left journal intact.`,
+        };
+      }
+
+      if (!vaultAlreadyMatches) {
+        if (!existingVaultRaw || !currentVaultFp) {
+          return {
+            kind: 'reconcile_session',
+            target: tx.accountId,
+            txId: tx.txId,
+            status: 'failed',
+            detail: `Vault credential missing for ${tx.accountId}; refusing overwrite and keeping journal intact.`,
+          };
+        }
+
+        if (tx.expectedVaultFingerprint) {
+          if (currentVaultFp !== tx.expectedVaultFingerprint) {
+            return {
+              kind: 'reconcile_session',
+              target: tx.accountId,
+              txId: tx.txId,
+              status: dryRun ? 'skipped' : 'failed',
+              detail: `Vault credential for ${tx.accountId} changed after tx-session creation (${tx.expectedVaultFingerprint.slice(0, 8)} -> ${currentVaultFp.slice(0, 8)}); refused overwrite.`,
+            };
+          }
+        } else {
+          // Legacy tx-session.json without expectedVaultFingerprint: require manifest baseline match and non-newer vault.
+          let manifest;
+          try {
+            manifest = await readCodexSessionManifest(tx.sessionDir);
+          } catch (mErr) {
+            return {
+              kind: 'reconcile_session',
+              target: tx.accountId,
+              txId: tx.txId,
+              status: 'failed',
+              detail: `Reading session manifest failed during legacy session recovery (${redactSecrets(mErr instanceof Error ? mErr.message : String(mErr))}); left journal intact.`,
+            };
+          }
+          if (
+            !manifest ||
+            manifest.lastSyncedFingerprint !== currentVaultFp ||
+            !sessionAuthRaw ||
+            isCodexAuthStrictlyNewer(existingVaultRaw, sessionAuthRaw)
+          ) {
+            return {
+              kind: 'reconcile_session',
+              target: tx.accountId,
+              txId: tx.txId,
+              status: dryRun ? 'skipped' : 'failed',
+              detail: `Legacy tx-session ${tx.txId} lacks expectedVaultFingerprint and current vault does not match verified session baseline; kept journal intact.`,
+            };
+          }
+        }
+      } else if (!parsedUserId && existingVaultRaw) {
+        try {
+          const parsedVault = parseCodexAuthJson(existingVaultRaw);
+          parsedUserId = parsedVault.chatgptUserId;
+          parsedWorkspaceId = parsedVault.chatgptAccountId;
+          const exp = parsedVault.accessTokenExpiresAt
+            ? Date.parse(parsedVault.accessTokenExpiresAt)
             : Number.NaN;
           if (Number.isFinite(exp)) sessionExpMs = exp;
+        } catch {
+          // keep optional fields unset
         }
-      } catch {
-        sessionValidAndMatches = false;
       }
-    }
 
-    if (!vaultAlreadyMatches && !sessionValidAndMatches) {
+      if (dryRun) {
+        return {
+          kind: 'reconcile_session',
+          target: tx.accountId,
+          txId: tx.txId,
+          status: 'planned',
+          detail: vaultAlreadyMatches
+            ? `Verified vault already has session credential ${tx.targetFingerprint.slice(0, 8)}; apply would sync manifest and clear tx-session.`
+            : `Would finish verified Codex session vault adoption (${tx.targetFingerprint.slice(0, 8)}) for ${tx.accountId} and clear tx-session.`,
+        };
+      }
+
+      if (!vaultAlreadyMatches && sessionAuthRaw) {
+        await this.vault.saveSecret(tx.targetProvider, tx.accountId, sessionAuthRaw);
+        const readback = await this.vault.loadSecret(tx.targetProvider, tx.accountId);
+        if (!readback || sha256Hex(readback) !== tx.targetFingerprint) {
+          return {
+            kind: 'reconcile_session',
+            target: tx.accountId,
+            txId: tx.txId,
+            status: 'failed',
+            detail: `Vault readback failed while recovering session sync ${tx.txId}; kept journal intact.`,
+          };
+        }
+      }
+
+      await this.usageStore.invalidateCredential(
+        tx.targetProvider,
+        tx.accountId,
+        tx.targetFingerprint,
+      );
+
+      await writeCodexSessionManifest(tx.sessionDir, {
+        schemaVersion: 1,
+        provider: 'codex',
+        accountId: tx.accountId,
+        ...(tx.expectedRecordKey ? { recordKey: tx.expectedRecordKey } : {}),
+        ...(parsedUserId ? { chatgptUserId: parsedUserId } : {}),
+        ...(parsedWorkspaceId ? { chatgptAccountId: parsedWorkspaceId } : {}),
+        lastSyncedFingerprint: tx.targetFingerprint,
+        ...(sessionExpMs !== undefined ? { lastSyncedAccessExpMs: sessionExpMs } : {}),
+        updatedAt: new Date().toISOString(),
+      });
+
+      await opts?.onBeforeJournalCleanup?.('session', tx.txId);
+      const cleared = await clearTxJournalIfOwned(this.home, 'session', tx.txId);
       return {
         kind: 'reconcile_session',
         target: tx.accountId,
         txId: tx.txId,
-        status: 'failed',
-        detail: `Interrupted session sync ${tx.txId} for ${tx.accountId} cannot verify source session auth.json; left journal intact.`,
+        status: cleared ? 'applied' : 'failed',
+        detail: cleared
+          ? `Reconciled interrupted Codex session sync ${tx.txId} for ${tx.accountId} idempotently.`
+          : `Session journal ${tx.txId} ownership changed before cleanup.`,
       };
-    }
+    };
 
     if (dryRun) {
-      return {
-        kind: 'reconcile_session',
-        target: tx.accountId,
-        txId: tx.txId,
-        status: 'planned',
-        detail: vaultAlreadyMatches
-          ? `Verified vault already has session credential ${tx.targetFingerprint.slice(0, 8)}; apply would sync manifest and clear tx-session.`
-          : `Would finish verified Codex session vault adoption (${tx.targetFingerprint.slice(0, 8)}) for ${tx.accountId} and clear tx-session.`,
-      };
+      return await executeReconcile();
     }
-
     if (!guard) {
       throw new AccswError(
         'internal_error',
         'reconcileSessionSyncJournalWithGuard requires active coordinator guard',
       );
     }
-
-    if (!vaultAlreadyMatches && sessionAuthRaw) {
-      await this.vault.saveSecret(tx.targetProvider, tx.accountId, sessionAuthRaw);
-      const readback = await this.vault.loadSecret(tx.targetProvider, tx.accountId);
-      if (!readback || sha256Hex(readback) !== tx.targetFingerprint) {
-        return {
-          kind: 'reconcile_session',
-          target: tx.accountId,
-          txId: tx.txId,
-          status: 'failed',
-          detail: `Vault readback failed while recovering session sync ${tx.txId}; kept journal intact.`,
-        };
-      }
-      await this.usageStore.invalidateCredential(
-        tx.targetProvider,
-        tx.accountId,
-        tx.targetFingerprint,
-      );
-    }
-
-    await writeCodexSessionManifest(tx.sessionDir, {
-      schemaVersion: 1,
-      provider: 'codex',
-      accountId: tx.accountId,
-      ...(tx.expectedRecordKey ? { recordKey: tx.expectedRecordKey } : {}),
-      ...(parsedUserId ? { chatgptUserId: parsedUserId } : {}),
-      ...(parsedWorkspaceId ? { chatgptAccountId: parsedWorkspaceId } : {}),
-      lastSyncedFingerprint: tx.targetFingerprint,
-      ...(sessionExpMs !== undefined ? { lastSyncedAccessExpMs: sessionExpMs } : {}),
-      updatedAt: new Date().toISOString(),
-    });
-
-    await opts?.onBeforeJournalCleanup?.('session', tx.txId);
-    const cleared = await clearTxJournalIfOwned(this.home, 'session', tx.txId);
-    return {
-      kind: 'reconcile_session',
-      target: tx.accountId,
-      txId: tx.txId,
-      status: cleared ? 'applied' : 'failed',
-      detail: cleared
-        ? `Reconciled interrupted Codex session sync ${tx.txId} for ${tx.accountId} idempotently.`
-        : `Session journal ${tx.txId} ownership changed before cleanup.`,
-    };
+    guard.assertActive();
+    return await withFileLock(
+      getCodexSessionLockPath(this.home, tx.accountId),
+      executeReconcile,
+    );
   }
 
   private async isProviderFreeOfPendingTx(provider: ProviderId): Promise<boolean> {

@@ -146,6 +146,43 @@ export interface ReconcileCodexSessionResult {
   activeFingerprint: string;
 }
 
+export interface CodexSessionAdoptRequest {
+  sessionAuthRaw: string;
+  sessionFingerprint: string;
+  expectedVaultFingerprint: string;
+  sessionHome: string;
+  sessionExpMs?: number;
+  expectedRecordKey?: string;
+  expectedUserId?: string;
+  expectedAccountId?: string;
+  registerOwnerPid?: number;
+}
+
+export type SessionAuthReadResult =
+  | { status: 'missing' }
+  | { status: 'present'; raw: string }
+  | { status: 'error'; code?: string; message: string; cause: unknown };
+
+export async function readCodexSessionAuthFile(
+  sessionAuthPath: string,
+): Promise<SessionAuthReadResult> {
+  try {
+    const raw = await fs.promises.readFile(sessionAuthPath, 'utf8');
+    return { status: 'present', raw };
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    if (e?.code === 'ENOENT') {
+      return { status: 'missing' };
+    }
+    return {
+      status: 'error',
+      code: e?.code,
+      message: e?.message ?? String(err),
+      cause: err,
+    };
+  }
+}
+
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
 }
@@ -167,8 +204,19 @@ export function getCodexSessionManifestPath(sessionHome: string): string {
 export async function readCodexSessionManifest(
   sessionHome: string,
 ): Promise<CodexSessionManifestV1 | null> {
-  const raw = await fs.promises.readFile(getCodexSessionManifestPath(sessionHome), 'utf8').catch(() => null);
-  if (!raw) return null;
+  let raw: string;
+  try {
+    raw = await fs.promises.readFile(getCodexSessionManifestPath(sessionHome), 'utf8');
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    if (e?.code === 'ENOENT') return null;
+    throw new AccswError(
+      'credential_error',
+      `Failed to read Codex session manifest (${e?.code ?? 'IO_ERROR'}) during readCodexSessionManifest: ${e?.message ?? String(err)}`,
+      { cause: err },
+    );
+  }
+  if (!raw.trim()) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<CodexSessionManifestV1>;
     if (
@@ -180,7 +228,7 @@ export async function readCodexSessionManifest(
       return parsed as CodexSessionManifestV1;
     }
   } catch {
-    // Ignore corrupt manifest
+    // Ignore corrupt manifest JSON
   }
   return null;
 }
@@ -252,6 +300,13 @@ async function unregisterSessionPid(activePath: string, pid: number): Promise<vo
   }
 }
 
+export async function registerCodexSessionPidInDir(
+  sessionHome: string,
+  pid: number,
+): Promise<void> {
+  await registerSessionPid(path.join(sessionHome, 'session-active.json'), pid);
+}
+
 export function getCodexSessionLockPath(home: string, accountId: string): string {
   const key = crypto.createHash('sha256').update(accountId, 'utf8').digest('hex').slice(0, 16);
   return path.join(getLocksDir(home), `session-codex-${key}.lock`);
@@ -265,17 +320,30 @@ export async function reconcileCodexSessionBeforeLaunch(opts: {
   expectedUserId?: string;
   expectedAccountId?: string;
   resolveConflict?: 'session' | 'vault';
-  adoptSessionToVault?: (sessionAuthRaw: string, sessionFingerprint: string) => Promise<void>;
+  adoptSessionToVault?: (req: CodexSessionAdoptRequest) => Promise<void>;
   registerOwnerPid?: number;
 }): Promise<ReconcileCodexSessionResult> {
   const sessionHome = getAccountSessionDir(opts.home, 'codex', opts.accountId);
   const lockPath = getCodexSessionLockPath(opts.home, opts.accountId);
 
-  return await withFileLock(lockPath, async () => {
+  const lockOutcome = await withFileLock<
+    | { kind: 'done'; result: ReconcileCodexSessionResult }
+    | { kind: 'pending_adopt'; request: CodexSessionAdoptRequest }
+  >(lockPath, async () => {
     await ensurePrivateDir(sessionHome);
     const sessionAuthPath = path.join(sessionHome, 'auth.json');
     const activePath = path.join(sessionHome, 'session-active.json');
-    const sessionAuthRaw = await fs.promises.readFile(sessionAuthPath, 'utf8').catch(() => null);
+
+    // Read strictly BEFORE seed or --prefer-session/--prefer-vault so I/O failures never trigger overwrite.
+    const authRead = await readCodexSessionAuthFile(sessionAuthPath);
+    if (authRead.status === 'error') {
+      throw new AccswError(
+        'credential_error',
+        `Failed to read isolated Codex session auth.json (${authRead.code ?? 'IO_ERROR'}) during reconcileCodexSessionBeforeLaunch: ${authRead.message}`,
+        { cause: authRead.cause },
+      );
+    }
+
     const manifest = await readCodexSessionManifest(sessionHome);
 
     const vaultParsed = parseCodexAuthJson(opts.authRaw);
@@ -301,17 +369,25 @@ export async function reconcileCodexSessionBeforeLaunch(opts: {
     const finishWithPid = async (
       action: ReconcileCodexSessionResult['action'],
       activeFingerprint: string,
-    ): Promise<ReconcileCodexSessionResult> => {
+    ): Promise<{ kind: 'done'; result: ReconcileCodexSessionResult }> => {
       if (opts.registerOwnerPid !== undefined) {
         await registerSessionPid(activePath, opts.registerOwnerPid);
       }
-      return { sessionHome, action, activeFingerprint };
+      return { kind: 'done', result: { sessionHome, action, activeFingerprint } };
     };
 
-    if (!sessionAuthRaw) {
+    if (authRead.status === 'missing') {
       await atomicWriteFile(sessionAuthPath, opts.authRaw, 0o600);
       await saveManifest(vaultFp, baseExpMs);
       return await finishWithPid('seeded', vaultFp);
+    }
+
+    const sessionAuthRaw = authRead.raw;
+    if (sessionAuthRaw.trim().length === 0) {
+      throw new AccswError(
+        'state_conflict',
+        `Isolated Codex session auth.json for ${opts.accountId} is empty (0 bytes); kept both session and vault copies untouched.`,
+      );
     }
 
     let sessionParsed: ReturnType<typeof parseCodexAuthJson>;
@@ -360,13 +436,20 @@ export async function reconcileCodexSessionBeforeLaunch(opts: {
     const activePids = await readLiveSessionPids(activePath);
     const otherActiveRunning = activePids.some((p) => p !== opts.registerOwnerPid);
 
-    const adoptSession = async () => {
-      if (opts.adoptSessionToVault) {
-        await opts.adoptSessionToVault(sessionAuthRaw, sessionFp);
-      }
-      await saveManifest(sessionFp, sessionExpMs);
-      return await finishWithPid('adopted_session', sessionFp);
-    };
+    const requestAdopt = (): { kind: 'pending_adopt'; request: CodexSessionAdoptRequest } => ({
+      kind: 'pending_adopt',
+      request: {
+        sessionAuthRaw,
+        sessionFingerprint: sessionFp,
+        expectedVaultFingerprint: vaultFp,
+        sessionHome,
+        sessionExpMs,
+        expectedRecordKey: targetRecordKey,
+        expectedUserId: targetUserId,
+        expectedAccountId: targetWorkspaceId,
+        registerOwnerPid: opts.registerOwnerPid,
+      },
+    });
 
     const syncVaultToSession = async () => {
       if (otherActiveRunning) {
@@ -378,7 +461,7 @@ export async function reconcileCodexSessionBeforeLaunch(opts: {
     };
 
     if (opts.resolveConflict === 'session') {
-      return await adoptSession();
+      return requestAdopt();
     }
     if (opts.resolveConflict === 'vault') {
       return await syncVaultToSession();
@@ -393,7 +476,7 @@ export async function reconcileCodexSessionBeforeLaunch(opts: {
       : isCodexAuthStrictlyNewer(sessionAuthRaw, opts.authRaw);
 
     if (sessionChanged && !vaultChanged && !isCodexAuthStrictlyNewer(opts.authRaw, sessionAuthRaw)) {
-      return await adoptSession();
+      return requestAdopt();
     }
 
     if (vaultChanged && !sessionChanged && !isCodexAuthStrictlyNewer(sessionAuthRaw, opts.authRaw)) {
@@ -408,6 +491,41 @@ export async function reconcileCodexSessionBeforeLaunch(opts: {
       },
     );
   });
+
+  if (lockOutcome.kind === 'done') {
+    return lockOutcome.result;
+  }
+
+  const req = lockOutcome.request;
+  // Release L2 before invoking adoptSessionToVault so the coordinator callback acquires L1 -> L2 cleanly.
+  if (opts.adoptSessionToVault) {
+    await opts.adoptSessionToVault(req);
+  } else {
+    await withFileLock(lockPath, async () => {
+      await writeCodexSessionManifest(sessionHome, {
+        schemaVersion: 1,
+        provider: 'codex',
+        accountId: opts.accountId,
+        ...(req.expectedRecordKey ? { recordKey: req.expectedRecordKey } : {}),
+        ...(req.expectedUserId ? { chatgptUserId: req.expectedUserId } : {}),
+        ...(req.expectedAccountId ? { chatgptAccountId: req.expectedAccountId } : {}),
+        lastSyncedFingerprint: req.sessionFingerprint,
+        ...(req.sessionExpMs !== undefined && Number.isFinite(req.sessionExpMs)
+          ? { lastSyncedAccessExpMs: req.sessionExpMs }
+          : {}),
+        updatedAt: new Date().toISOString(),
+      });
+      if (req.registerOwnerPid !== undefined) {
+        await registerCodexSessionPidInDir(sessionHome, req.registerOwnerPid);
+      }
+    });
+  }
+
+  return {
+    sessionHome,
+    action: 'adopted_session',
+    activeFingerprint: req.sessionFingerprint,
+  };
 }
 
 export async function launchCodexSession(opts: {
@@ -421,7 +539,7 @@ export async function launchCodexSession(opts: {
   expectedUserId?: string;
   expectedAccountId?: string;
   resolveConflict?: 'session' | 'vault';
-  adoptSessionToVault?: (sessionAuthRaw: string, sessionFingerprint: string) => Promise<void>;
+  adoptSessionToVault?: (req: CodexSessionAdoptRequest) => Promise<void>;
 }): Promise<number> {
   const reconciled = await reconcileCodexSessionBeforeLaunch({
     home: opts.home,

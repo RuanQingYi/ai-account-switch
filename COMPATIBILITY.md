@@ -45,7 +45,7 @@ This document tracks the supported operating systems, OS credential backends, up
    ```
    - Upgrades legacy v1 vault files to **v2 per-account AAD encryption** (`accsw-vault:v2:<provider>:<accountId>`) with post-write readback verification before unlinking legacy files. Quarantines legacy filename collisions instead of guessing an owner.
    - Encrypts legacy plaintext Antigravity Desktop snapshots into `snapshot.enc` with per-file SHA-256 verification.
-   - Reconciles pending `tx-*.json` journals (`switch`, `import`, `preset`, `session`) safely under the global mutation coordinator, finalizing `committed_verified` cleanup idempotently and finishing or preserving interrupted session/live token adoptions cleanly.
+   - Reconciles pending `tx-*.json` journals (`switch`, `import`, `preset`, `session`) safely under strict `L1 -> L2` coordinator locking, verifying expected vault baseline hashes before completing or preserving interrupted session/live token adoptions cleanly (while fail-closing on non-`ENOENT` session I/O errors and 0-byte `auth.json` files).
 
 ---
 

@@ -66,11 +66,27 @@ export interface AccountRecord {
   lastUsedAt?: string;
 }
 
+export interface QuotaDecisionSummary {
+  schemaVersion: 1;
+  status: 'ready' | 'wait' | 'unknown';
+  reason: string;
+  limitingWindow?: 'fiveHour' | 'weekly' | 'scopedModel' | 'rejected';
+  limitingScope?: string;
+  usedPct?: number;
+  thresholdPct?: number;
+  nextResetAt?: string;
+  nextResetEstimated?: boolean;
+  sampleAgeSeconds?: number;
+  source?: UsageSnapshot['source'];
+  stale: boolean;
+}
+
 export interface AccountWithUsage {
   rowNumber: number;
   account: AccountRecord;
   active: boolean;
   usage: UsageSnapshot | null;
+  quotaDecision?: QuotaDecisionSummary;
 }
 
 export interface HealthAlert {
@@ -175,6 +191,7 @@ export interface DoctorReport {
 }
 
 function resolveSessionToken(): string {
+  if (typeof window === 'undefined') return '';
   const params = new URLSearchParams(window.location.search);
   const urlToken = params.get('token')?.trim();
   if (urlToken) {
@@ -325,4 +342,48 @@ export function formatCountdown(iso?: string, nowMs = Date.now()): string {
   if (d > 0) return `${d}d ${h}h`;
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
+}
+
+function formatAgeShort(sec?: number): string | undefined {
+  if (sec === undefined || !Number.isFinite(sec) || sec < 0) return undefined;
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const m = Math.floor(sec / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h`;
+}
+
+export function describeQuotaDecision(
+  decision: QuotaDecisionSummary | undefined,
+  nowMs = Date.now(),
+): {
+  status: QuotaDecisionSummary['status'];
+  label: string;
+  detail: string;
+} | null {
+  if (!decision) return null;
+  const parts: string[] = [];
+  if (decision.limitingScope && decision.usedPct !== undefined && decision.thresholdPct !== undefined) {
+    parts.push(`${decision.limitingScope} ${Math.round(decision.usedPct)}/${Math.round(decision.thresholdPct)}%`);
+  } else if (decision.limitingScope) {
+    parts.push(decision.limitingScope);
+  } else if (decision.reason) {
+    parts.push(decision.reason);
+  }
+  if (decision.nextResetAt) {
+    const cd = formatCountdown(decision.nextResetAt, nowMs);
+    if (cd !== '-') {
+      parts.push(`reset ${cd}${decision.nextResetEstimated ? ' est.' : ''}`);
+    }
+  } else if (decision.status === 'wait') {
+    parts.push('reset unknown');
+  }
+  const age = formatAgeShort(decision.sampleAgeSeconds);
+  if (decision.source || decision.stale) {
+    parts.push(`${decision.source ?? 'cache'}${decision.stale ? ' stale' : ''}${age ? ` ${age}` : ''}`);
+  }
+  return {
+    status: decision.status,
+    label: decision.status,
+    detail: parts.join(' · '),
+  };
 }
