@@ -5,7 +5,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AccswError,
   MemoryOsSecurityBackend,
@@ -13,13 +13,19 @@ import {
 } from '../../packages/core/src/index.js';
 import {
   AccountSwitchManager,
+  type SessionSyncTxJournal,
+  createTxJournalIfAbsent,
   getCodexSessionLockPath,
   prepareClaudeSessionDir,
   readCodexSessionManifest,
+  reconcileCodexSessionBeforeLaunch,
   writeCodexSessionManifest,
 } from '../../packages/providers/src/index.js';
 import { createAccswApp } from '../../packages/server/src/index.js';
 import { buildProgram } from '../../packages/cli/src/program.js';
+import { formatQuotaDecisionPlain } from '../../packages/cli/src/format.js';
+import { renderTuiDecisionSummary } from '../../packages/cli/src/tui/app.js';
+import { describeQuotaDecision } from '../../packages/web/src/api/client.js';
 
 const PROVIDERS_DIST_URL = pathToFileURL(path.resolve('packages/providers/dist/index.js')).href;
 const CORE_DIST_URL = pathToFileURL(path.resolve('packages/core/dist/index.js')).href;
@@ -687,5 +693,512 @@ describe('v1.2.0 Session Reconciliation, Strict Isolation, Shared Scheduler & Un
       cliStatusParsed.data.providers.claude.accounts.map((r) => [r.account.id, r.quotaDecision]),
     );
     expect(cliStatusDecisions).toEqual(mgrDecisions);
+  });
+
+  it('P0-1: aborts without overwriting auth.json, manifest, or vault on EIO/EACCES/0-byte reads, and seeds only on ENOENT', async () => {
+    const sb = await createSandbox('p01-read-guard');
+    const expOld = Math.floor(Date.now() / 1000) + 1_000;
+    const expNew = expOld + 5_000;
+    const oldVault = makeCodexAuthJson({
+      email: 'p01@example.com',
+      userId: 'user-p01',
+      workspaceId: 'ws-p01',
+      refreshToken: 'rt_p01_old',
+      expSec: expOld,
+    });
+    const newSession = makeCodexAuthJson({
+      email: 'p01@example.com',
+      userId: 'user-p01',
+      workspaceId: 'ws-p01',
+      refreshToken: 'rt_p01_new',
+      expSec: expNew,
+    });
+
+    const acc = await sb.mgr.importCodexAuthRaw(oldVault, { activateLive: false });
+    const sessionDir = getAccountSessionDir(sb.home, 'codex', acc.id);
+    const sessionAuthPath = path.join(sessionDir, 'auth.json');
+
+    // 1) ENOENT -> seeds cleanly once and creates manifest
+    const seedRes = await reconcileCodexSessionBeforeLaunch({
+      home: sb.home,
+      accountId: acc.id,
+      authRaw: oldVault,
+      expectedRecordKey: acc.externalIds.recordKey,
+    });
+    expect(seedRes.action).toBe('seeded');
+    expect(await fsp.readFile(sessionAuthPath, 'utf8')).toBe(oldVault);
+    const initialManifestRaw = await fsp.readFile(path.join(sessionDir, 'session-manifest.json'), 'utf8');
+
+    // Replace session auth with newer verified credential
+    await fsp.writeFile(sessionAuthPath, newSession, 'utf8');
+
+    // 2) EIO / EACCES on session auth.json read (including --prefer-session / --prefer-vault) MUST fail closed & keep all files byte-identical
+    const origReadFile = fs.promises.readFile.bind(fs.promises);
+    for (const errCode of ['EIO', 'EACCES'] as const) {
+      const spy = vi.spyOn(fs.promises, 'readFile').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+        if (typeof p === 'string' && path.resolve(p) === path.resolve(sessionAuthPath)) {
+          const e = new Error(`${errCode}: simulated read failure`) as NodeJS.ErrnoException;
+          e.code = errCode;
+          return Promise.reject(e);
+        }
+        return (origReadFile as (...a: unknown[]) => Promise<unknown>)(p, ...rest);
+      }) as typeof fs.promises.readFile);
+
+      try {
+        for (const mode of [undefined, 'session', 'vault'] as const) {
+          let errThrown: unknown;
+          try {
+            await sb.mgr.launchSession('codex', acc.id, ['-e', 'process.exit(0)'], {
+              executable: process.execPath,
+              resolveConflict: mode,
+            });
+          } catch (err) {
+            errThrown = err;
+          }
+          expect(errThrown).toBeInstanceOf(AccswError);
+          expect((errThrown as AccswError).code).toBe('credential_error');
+          expect((errThrown as Error).message).toContain(errCode);
+          expect((errThrown as Error).message).toContain('reconcileCodexSessionBeforeLaunch');
+        }
+      } finally {
+        spy.mockRestore();
+      }
+
+      // Byte-for-byte preservation across auth.json, manifest, session-active.json, and vault
+      expect(await fsp.readFile(sessionAuthPath, 'utf8')).toBe(newSession);
+      expect(await fsp.readFile(path.join(sessionDir, 'session-manifest.json'), 'utf8')).toBe(initialManifestRaw);
+      expect(fs.existsSync(path.join(sessionDir, 'session-active.json'))).toBe(false);
+      expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(oldVault);
+    }
+
+    // 3) Transient I/O error clears -> next launch succeeds & adopts newer verified session token
+    const exitOk = await sb.mgr.launchSession('codex', acc.id, ['-e', 'process.exit(0)'], {
+      executable: process.execPath,
+    });
+    expect(exitOk).toBe(0);
+    expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(newSession);
+
+    // 4) 0-byte empty file and corrupt JSON MUST never enter 'seeded' branch (even with --prefer-vault)
+    for (const badContent of ['', '{corrupt']) {
+      await fsp.writeFile(sessionAuthPath, badContent, 'utf8');
+      for (const mode of [undefined, 'vault'] as const) {
+        await expect(
+          sb.mgr.launchSession('codex', acc.id, ['-e', 'process.exit(0)'], {
+            executable: process.execPath,
+            resolveConflict: mode,
+          }),
+        ).rejects.toMatchObject({ code: 'state_conflict' });
+        expect(await fsp.readFile(sessionAuthPath, 'utf8')).toBe(badContent);
+      }
+    }
+  });
+
+  it('P0-2: revalidates vault inside coordinator before session adopt (protects C against A->C race, handles idempotent B, account deletion & workspace change)', async () => {
+    const sb = await createSandbox('p02-vault-reval');
+    const baseExp = Math.floor(Date.now() / 1000) + 1_000;
+    const authA = makeCodexAuthJson({
+      email: 'p02@example.com',
+      userId: 'user-p02',
+      workspaceId: 'ws-p02',
+      refreshToken: 'rt_A',
+      expSec: baseExp,
+    });
+    const authB = makeCodexAuthJson({
+      email: 'p02@example.com',
+      userId: 'user-p02',
+      workspaceId: 'ws-p02',
+      refreshToken: 'rt_B',
+      expSec: baseExp + 3_600,
+    });
+    const authC = makeCodexAuthJson({
+      email: 'p02@example.com',
+      userId: 'user-p02',
+      workspaceId: 'ws-p02',
+      refreshToken: 'rt_C',
+      expSec: baseExp + 7_200,
+    });
+
+    const acc = await sb.mgr.importCodexAuthRaw(authA, { activateLive: false });
+    const sessionDir = getAccountSessionDir(sb.home, 'codex', acc.id);
+    const sessionAuthPath = path.join(sessionDir, 'auth.json');
+    await fsp.mkdir(sessionDir, { recursive: true });
+    await fsp.writeFile(sessionAuthPath, authB, 'utf8');
+    await writeCodexSessionManifest(sessionDir, {
+      schemaVersion: 1,
+      provider: 'codex',
+      accountId: acc.id,
+      recordKey: acc.externalIds.recordKey,
+      lastSyncedFingerprint: sha256(authA),
+      updatedAt: new Date().toISOString(),
+    });
+
+    // Case 1: Between initial launch read (A) and coordinator commit, concurrent update writes C -> keep C in vault & B in session!
+    for (const resolveConflict of [undefined, 'session'] as const) {
+      await sb.mgr.vault.saveSecret('codex', acc.id, authA);
+      await fsp.writeFile(sessionAuthPath, authB, 'utf8');
+      await writeCodexSessionManifest(sessionDir, {
+        schemaVersion: 1,
+        provider: 'codex',
+        accountId: acc.id,
+        recordKey: acc.externalIds.recordKey,
+        lastSyncedFingerprint: sha256(authA),
+        updatedAt: new Date().toISOString(),
+      });
+
+      await expect(
+        sb.mgr.launchSession('codex', acc.id, ['-e', 'process.exit(0)'], {
+          executable: process.execPath,
+          resolveConflict,
+          onBeforeAdoptCoordinator: async () => {
+            await sb.mgr.importCodexAuthRaw(authC, { activateLive: false });
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'state_conflict' });
+
+      expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(authC);
+      expect(await fsp.readFile(sessionAuthPath, 'utf8')).toBe(authB);
+      expect(fs.existsSync(path.join(sb.home, 'locks', 'tx-session.json'))).toBe(false);
+    }
+
+    // Case 2: Concurrent operation already saved exact target B -> idempotent no-op without writing tx-session
+    await sb.mgr.vault.saveSecret('codex', acc.id, authA);
+    await writeCodexSessionManifest(sessionDir, {
+      schemaVersion: 1,
+      provider: 'codex',
+      accountId: acc.id,
+      recordKey: acc.externalIds.recordKey,
+      lastSyncedFingerprint: sha256(authA),
+      updatedAt: new Date().toISOString(),
+    });
+    const idemCode = await sb.mgr.launchSession('codex', acc.id, ['-e', 'process.exit(0)'], {
+      executable: process.execPath,
+      onBeforeAdoptCoordinator: async () => {
+        await sb.mgr.importCodexAuthRaw(authB, { activateLive: false });
+      },
+    });
+    expect(idemCode).toBe(0);
+    expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(authB);
+    expect((await readCodexSessionManifest(sessionDir))?.lastSyncedFingerprint).toBe(sha256(authB));
+    expect(fs.existsSync(path.join(sb.home, 'locks', 'tx-session.json'))).toBe(false);
+
+    // Case 3: Vault load error inside coordinator fails closed and leaves state intact
+    await sb.mgr.vault.saveSecret('codex', acc.id, authA);
+    await writeCodexSessionManifest(sessionDir, {
+      schemaVersion: 1,
+      provider: 'codex',
+      accountId: acc.id,
+      recordKey: acc.externalIds.recordKey,
+      lastSyncedFingerprint: sha256(authA),
+      updatedAt: new Date().toISOString(),
+    });
+    let vaultLoads = 0;
+    const loadSpy = vi.spyOn(sb.mgr.vault, 'loadSecret').mockImplementation(async (p, id) => {
+      vaultLoads += 1;
+      if (vaultLoads >= 2) {
+        throw new AccswError('vault_error', 'simulated coordinator vault failure');
+      }
+      return authA;
+    });
+    try {
+      await expect(
+        sb.mgr.launchSession('codex', acc.id, ['-e', 'process.exit(0)'], {
+          executable: process.execPath,
+        }),
+      ).rejects.toMatchObject({ code: 'vault_error' });
+    } finally {
+      loadSpy.mockRestore();
+    }
+    expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(authA);
+    expect(await fsp.readFile(sessionAuthPath, 'utf8')).toBe(authB);
+
+    // Case 4: Account removed OR workspace changed before coordinator commit -> aborts cleanly
+    await sb.mgr.vault.saveSecret('codex', acc.id, authA);
+    await expect(
+      sb.mgr.launchSession('codex', acc.id, ['-e', 'process.exit(0)'], {
+        executable: process.execPath,
+        onBeforeAdoptCoordinator: async () => {
+          await sb.mgr.registry.mutate((draft) => {
+            const target = draft.accounts.find((a) => a.provider === 'codex' && a.id === acc.id);
+            if (target) target.externalIds.chatgptAccountId = 'ws-mutated';
+          });
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'state_conflict' });
+    expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(authA);
+    expect(await fsp.readFile(sessionAuthPath, 'utf8')).toBe(authB);
+
+    await expect(
+      sb.mgr.launchSession('codex', acc.id, ['-e', 'process.exit(0)'], {
+        executable: process.execPath,
+        onBeforeAdoptCoordinator: async () => {
+          await sb.mgr.removeAccounts('codex', [acc.id]);
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'state_conflict' });
+  });
+
+  it('P0-3: repair --apply honors expectedVaultFingerprint, handles crash before manifest update, and guards legacy tx-session journals', async () => {
+    const sb = await createSandbox('p03-repair');
+    const baseExp = Math.floor(Date.now() / 1000) + 1_000;
+    const authA = makeCodexAuthJson({
+      email: 'p03@example.com',
+      userId: 'user-p03',
+      workspaceId: 'ws-p03',
+      refreshToken: 'rt_p03_A',
+      expSec: baseExp,
+    });
+    const authB = makeCodexAuthJson({
+      email: 'p03@example.com',
+      userId: 'user-p03',
+      workspaceId: 'ws-p03',
+      refreshToken: 'rt_p03_B',
+      expSec: baseExp + 3_600,
+    });
+    const authC = makeCodexAuthJson({
+      email: 'p03@example.com',
+      userId: 'user-p03',
+      workspaceId: 'ws-p03',
+      refreshToken: 'rt_p03_C',
+      expSec: baseExp + 7_200,
+    });
+
+    const acc = await sb.mgr.importCodexAuthRaw(authA, { activateLive: false });
+    const sessionDir = getAccountSessionDir(sb.home, 'codex', acc.id);
+    await fsp.mkdir(sessionDir, { recursive: true });
+    await fsp.writeFile(path.join(sessionDir, 'auth.json'), authB, 'utf8');
+    await writeCodexSessionManifest(sessionDir, {
+      schemaVersion: 1,
+      provider: 'codex',
+      accountId: acc.id,
+      recordKey: acc.externalIds.recordKey,
+      lastSyncedFingerprint: sha256(authA),
+      updatedAt: new Date().toISOString(),
+    });
+
+    // 1) Crash after vault write (B) and before manifest update (still A)
+    const child = spawnSandboxScript(
+      `
+      import { AccountSwitchManager } from '${PROVIDERS_DIST_URL}';
+      import { MemoryOsSecurityBackend } from '${CORE_DIST_URL}';
+      const mgr = new AccountSwitchManager({ home: process.env.ACCSW_HOME, osSecurity: new MemoryOsSecurityBackend() });
+      await mgr.launchSession('codex', ${JSON.stringify(acc.id)}, ['-e', 'process.exit(0)'], {
+        executable: ${JSON.stringify(process.execPath)},
+        onBeforeManifestUpdate: async () => {
+          console.log('BEFORE_MANIFEST_READY');
+          await new Promise(() => {});
+        },
+      });
+      `,
+      sb.env,
+    );
+    await waitForStdoutToken(child, 'BEFORE_MANIFEST_READY');
+    child.kill('SIGKILL');
+    await waitForExit(child);
+
+    expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(authB);
+    expect((await readCodexSessionManifest(sessionDir))?.lastSyncedFingerprint).toBe(sha256(authA));
+
+    const repAfterVault = await sb.mgr.repair({ dryRun: false, provider: 'codex' });
+    expect(repAfterVault.summary.applied).toBe(1);
+    expect((await readCodexSessionManifest(sessionDir))?.lastSyncedFingerprint).toBe(sha256(authB));
+    expect(fs.existsSync(path.join(sb.home, 'locks', 'tx-session.json'))).toBe(false);
+    expect((await sb.mgr.repair({ dryRun: false, provider: 'codex' })).summary.applied).toBe(0);
+
+    // 2) Journal has expectedVaultFingerprint=A, but vault updated to C -> repair refuses overwrite and preserves journal & C
+    await sb.mgr.vault.saveSecret('codex', acc.id, authC);
+    const conflictJournal: SessionSyncTxJournal = {
+      schemaVersion: 1,
+      txId: crypto.randomUUID(),
+      kind: 'session_sync',
+      provider: 'session',
+      targetProvider: 'codex',
+      accountId: acc.id,
+      sessionDir,
+      targetFingerprint: sha256(authB),
+      expectedVaultFingerprint: sha256(authA),
+      expectedRecordKey: acc.externalIds.recordKey,
+      phase: 'syncing_vault',
+      startedAt: new Date().toISOString(),
+    };
+    await createTxJournalIfAbsent(sb.home, conflictJournal);
+
+    const dryConflict = await sb.mgr.repair({ dryRun: true, provider: 'codex' });
+    expect(dryConflict.actions.some((a) => a.kind === 'reconcile_session' && a.status === 'skipped')).toBe(true);
+    const applyConflict = await sb.mgr.repair({ dryRun: false, provider: 'codex' });
+    expect(applyConflict.summary.failed).toBe(1);
+    expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(authC);
+    expect(fs.existsSync(path.join(sb.home, 'locks', 'tx-session.json'))).toBe(true);
+    await fsp.rm(path.join(sb.home, 'locks', 'tx-session.json'), { force: true });
+
+    // 3) Legacy journal WITHOUT expectedVaultFingerprint:
+    //    3a) vault is still C (does not match manifest A) -> refuses overwrite!
+    await writeCodexSessionManifest(sessionDir, {
+      schemaVersion: 1,
+      provider: 'codex',
+      accountId: acc.id,
+      recordKey: acc.externalIds.recordKey,
+      lastSyncedFingerprint: sha256(authA),
+      updatedAt: new Date().toISOString(),
+    });
+    const legacyJournal: SessionSyncTxJournal = {
+      schemaVersion: 1,
+      txId: crypto.randomUUID(),
+      kind: 'session_sync',
+      provider: 'session',
+      targetProvider: 'codex',
+      accountId: acc.id,
+      sessionDir,
+      targetFingerprint: sha256(authB),
+      expectedRecordKey: acc.externalIds.recordKey,
+      phase: 'syncing_vault',
+      startedAt: new Date().toISOString(),
+    };
+    await createTxJournalIfAbsent(sb.home, legacyJournal);
+    const legacyFail = await sb.mgr.repair({ dryRun: false, provider: 'codex' });
+    expect(legacyFail.summary.failed).toBe(1);
+    expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(authC);
+
+    //    3b) vault equals manifest baseline A -> legacy recovery succeeds once, second repair is idempotent
+    await sb.mgr.vault.saveSecret('codex', acc.id, authA);
+    const legacyPass = await sb.mgr.repair({ dryRun: false, provider: 'codex' });
+    expect(legacyPass.summary.applied).toBe(1);
+    expect(await sb.mgr.vault.loadSecret('codex', acc.id)).toBe(authB);
+    expect(fs.existsSync(path.join(sb.home, 'locks', 'tx-session.json'))).toBe(false);
+    expect((await sb.mgr.repair({ dryRun: false, provider: 'codex' })).summary.applied).toBe(0);
+  });
+
+  it('P1a: renders consistent quotaDecision status, limiting scope, estimated reset, and stale/source across CLI JSON, CLI text, TUI summary, and Web helper', async () => {
+    const sb = await createSandbox('p1a-surfaces');
+    const now = Date.now();
+    const resetIso = new Date(now + 1_800_000).toISOString();
+
+    // Two Codex workspaces sharing same email + model-scoped + stale cache + wait-missing-reset cases
+    const codexWs1 = await sb.mgr.importCodexAuthRaw(
+      makeCodexAuthJson({
+        email: 'shared@example.com',
+        userId: 'user-shared',
+        workspaceId: 'ws-alpha',
+        refreshToken: 'rt_alpha',
+      }),
+      { alias: 'alpha', activateLive: false },
+    );
+    const codexWs2 = await sb.mgr.importCodexAuthRaw(
+      makeCodexAuthJson({
+        email: 'shared@example.com',
+        userId: 'user-shared',
+        workspaceId: 'ws-beta',
+        refreshToken: 'rt_beta',
+      }),
+      { alias: 'beta', activateLive: false },
+    );
+
+    const claudeScoped = await sb.mgr.addClaudeToken('sk-ant-api03-p1a_scoped', {
+      email: 'scoped@example.com',
+    });
+    const claudeMissingReset = await sb.mgr.addClaudeToken('sk-ant-api03-p1a_noreset', {
+      email: 'noreset@example.com',
+    });
+    const claudeStaleEst = await sb.mgr.addClaudeToken('sk-ant-api03-p1a_staleest', {
+      email: 'staleest@example.com',
+    });
+
+    await sb.mgr.registry.mutate((draft) => {
+      draft.settings.autoswitch.model = 'all';
+      draft.settings.autoswitch.weeklyThreshold = 75;
+    });
+
+    // Seed usage directly via UsageStore leases
+    const seedOk = async (provider: 'codex' | 'claude', accountId: string, snap: Parameters<typeof sb.mgr.usageStore.recordSuccess>[2]) => {
+      const r = await sb.mgr.usageStore.reserve(provider, accountId, { nowMs: now });
+      await sb.mgr.usageStore.recordSuccess(provider, accountId, snap, {
+        leaseId: r.leaseId,
+        generation: r.generation,
+        nowMs: now,
+      });
+    };
+
+    await seedOk('codex', codexWs1.id, {
+      provider: 'codex',
+      accountId: codexWs1.id,
+      fiveHour: { usedPct: 25, remainingPct: 75, resetsAt: resetIso },
+      fetchedAt: new Date(now).toISOString(),
+      source: 'api',
+    });
+    await seedOk('codex', codexWs2.id, {
+      provider: 'codex',
+      accountId: codexWs2.id,
+      fiveHour: { usedPct: 95, remainingPct: 5, resetsAt: resetIso },
+      fetchedAt: new Date(now).toISOString(),
+      source: 'api',
+    });
+    await seedOk('claude', claudeScoped.id, {
+      provider: 'claude',
+      accountId: claudeScoped.id,
+      fiveHour: { usedPct: 20, remainingPct: 80, resetsAt: resetIso },
+      scopedModels: [{ name: 'Fable', usedPct: 85, remainingPct: 15, resetsAt: resetIso }],
+      fetchedAt: new Date(now).toISOString(),
+      source: 'api',
+    });
+    await seedOk('claude', claudeMissingReset.id, {
+      provider: 'claude',
+      accountId: claudeMissingReset.id,
+      fiveHour: { usedPct: 100, remainingPct: 0 },
+      fetchedAt: new Date(now).toISOString(),
+      source: 'headers',
+    });
+    await seedOk('claude', claudeStaleEst.id, {
+      provider: 'claude',
+      accountId: claudeStaleEst.id,
+      weekly: {
+        usedPct: 70,
+        remainingPct: 30,
+        projectedExhaustionAt: resetIso,
+      },
+      fetchedAt: new Date(now - 2 * 3_600_000).toISOString(),
+      source: 'api',
+    });
+    // Trigger 429 stale failure on claudeStaleEst (which has projectedExhaustionAt without fixed resetsAt -> nextResetEstimated: true)
+    const rStale = await sb.mgr.usageStore.reserve('claude', claudeStaleEst.id, { force: true, nowMs: now });
+    await sb.mgr.usageStore.recordFailure('claude', claudeStaleEst.id, 'http-429', {
+      leaseId: rStale.leaseId,
+      generation: rStale.generation,
+      nowMs: now,
+    });
+
+    const state = await sb.mgr.getState({ offline: true });
+    const allRows = [...state.providers.codex.accounts, ...state.providers.claude.accounts];
+
+    // Check scoped model name on claudeScoped, separate workspace status on shared@example.com, stale+estimated on claudeStaleEst
+    const rAlpha = allRows.find((r) => r.account.id === codexWs1.id)!;
+    const rBeta = allRows.find((r) => r.account.id === codexWs2.id)!;
+    const rScoped = allRows.find((r) => r.account.id === claudeScoped.id)!;
+    const rNoReset = allRows.find((r) => r.account.id === claudeMissingReset.id)!;
+    const rStaleEst = allRows.find((r) => r.account.id === claudeStaleEst.id)!;
+
+    expect(rAlpha.quotaDecision?.status).toBe('ready');
+    expect(rBeta.quotaDecision?.status).toBe('wait');
+    expect(rScoped.quotaDecision?.status).toBe('wait');
+    expect(rScoped.quotaDecision?.limitingScope).toBe('Fable');
+    expect(rNoReset.quotaDecision?.status).toBe('wait');
+    expect(rNoReset.quotaDecision?.nextResetAt).toBeUndefined();
+    expect(rStaleEst.quotaDecision?.status).toBe('unknown');
+    expect(rStaleEst.quotaDecision?.stale).toBe(true);
+
+    for (const row of [rAlpha, rBeta, rScoped, rNoReset, rStaleEst]) {
+      const cliPlain = formatQuotaDecisionPlain(row.quotaDecision, now);
+      const tuiSummary = renderTuiDecisionSummary(row, now);
+      const webDesc = describeQuotaDecision(row.quotaDecision, now);
+
+      expect(webDesc).not.toBeNull();
+      expect(cliPlain).toContain(row.quotaDecision!.status);
+      expect(tuiSummary).toContain(cliPlain);
+      expect(webDesc!.status).toBe(row.quotaDecision!.status);
+      expect(cliPlain).toContain(webDesc!.detail);
+    }
+
+    expect(formatQuotaDecisionPlain(rScoped.quotaDecision, now)).toContain('Fable 85/75%');
+    expect(describeQuotaDecision(rNoReset.quotaDecision, now)?.detail).toContain('reset unknown');
+    expect(describeQuotaDecision(rStaleEst.quotaDecision, now)?.detail).toContain('stale');
+    expect(describeQuotaDecision(rStaleEst.quotaDecision, now)?.detail).toContain('est.');
   });
 });

@@ -4,6 +4,7 @@ import {
   type AutoSwitchEvent,
   type JsonEnvelope,
   type ProviderId,
+  type QuotaDecisionSummary,
   type QuotaWindow,
   type SwitchResult,
   type UsageSnapshot,
@@ -174,8 +175,75 @@ function formatPlanAndSeat(plan?: string, seatTier?: string): string {
   return seatStr ? `${planStr} ${seatStr}` : planStr;
 }
 
+function formatCompactCountdown(iso: string | undefined, nowMs: number): string | undefined {
+  if (!iso) return undefined;
+  const ms = Date.parse(iso) - nowMs;
+  if (!Number.isFinite(ms)) return undefined;
+  if (ms <= 0) return 'now';
+  const totalSec = Math.floor(ms / 1000);
+  const d = Math.floor(totalSec / 86400);
+  const h = Math.floor((totalSec % 86400) / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function formatAgeCompact(ageSec: number | undefined): string | undefined {
+  if (ageSec === undefined || !Number.isFinite(ageSec) || ageSec < 0) return undefined;
+  if (ageSec < 60) return `${Math.round(ageSec)}s`;
+  const mins = Math.floor(ageSec / 60);
+  if (mins < 60) return `${mins}m`;
+  return `${Math.floor(mins / 60)}h`;
+}
+
+export function formatQuotaDecisionPlain(
+  decision: QuotaDecisionSummary | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!decision) return '';
+  const parts: string[] = [decision.status];
+  if (decision.limitingScope && decision.usedPct !== undefined && decision.thresholdPct !== undefined) {
+    parts.push(`${decision.limitingScope} ${Math.round(decision.usedPct)}/${Math.round(decision.thresholdPct)}%`);
+  } else if (decision.limitingScope) {
+    parts.push(decision.limitingScope);
+  } else if (decision.reason) {
+    parts.push(decision.reason);
+  }
+  const cd = formatCompactCountdown(decision.nextResetAt, nowMs);
+  if (cd) {
+    parts.push(`reset ${cd}${decision.nextResetEstimated ? ' est.' : ''}`);
+  } else if (decision.status === 'wait') {
+    parts.push('reset unknown');
+  }
+  const age = formatAgeCompact(decision.sampleAgeSeconds);
+  if (decision.source || decision.stale) {
+    const srcLabel = `${decision.source ?? 'cache'}${decision.stale ? ' stale' : ''}${age ? ` ${age}` : ''}`;
+    parts.push(srcLabel);
+  }
+  return parts.join(' · ');
+}
+
+export function formatQuotaDecisionTag(
+  decision: QuotaDecisionSummary | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!decision) return '';
+  const plain = formatQuotaDecisionPlain(decision, nowMs);
+  const color =
+    decision.status === 'ready'
+      ? PALETTE.ok
+      : decision.status === 'wait'
+        ? PALETTE.err
+        : PALETTE.warn;
+  return fg(color, plain, { bold: decision.status === 'wait' });
+}
+
 function accountFlagsAndExtras(row: AccountWithUsage): string {
   const parts: string[] = [];
+  if (row.quotaDecision) {
+    parts.push(formatQuotaDecisionTag(row.quotaDecision));
+  }
   const fable = row.usage?.scopedModels?.find((s) => s.name.toLowerCase() === 'fable');
   if (fable) {
     const rem = Math.round(fable.remainingPct);
@@ -347,8 +415,9 @@ export function renderStatusOverview(state: SystemStateSnapshot): string {
 
     const label = gradientText(truncateVis(accountDisplayLabel(active.account), 54), theme.accent, theme.secondary, true);
     const badge = formatPlanAndSeat(active.usage?.plan || active.account.plan, active.usage?.seatTier || active.account.seatTier);
+    const decTag = active.quotaDecision ? `  ${formatQuotaDecisionTag(active.quotaDecision)}` : '';
     const countTag = fg(PALETTE.dim, `[${prov.accounts.length} stored]`);
-    provLines.push(`${titleCol}  ${fg(PALETTE.gold, GLYPHS.active, { bold: true })} ${label}  ${badge}  ${countTag}`);
+    provLines.push(`${titleCol}  ${fg(PALETTE.gold, GLYPHS.active, { bold: true })} ${label}  ${badge}${decTag}  ${countTag}`);
 
     const extras: string[] = [];
     const fable = active.usage?.scopedModels?.find((s) => s.name.toLowerCase() === 'fable');

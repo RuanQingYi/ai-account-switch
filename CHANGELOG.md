@@ -4,6 +4,14 @@ All notable changes to `accsw` are documented in this file.
 
 The format follows Keep a Changelog conventions and semantic versioning.
 
+## [1.2.2] — 2026-12-06
+
+### Fixed & Added
+
+- **Fail-closed Codex session read guard:** Non-`ENOENT` I/O errors (`EIO`, `EACCES`) and empty 0-byte `auth.json` files during isolated session launches now abort cleanly with OS error details without re-seeding or overwriting existing session credentials (even under `--prefer-session` or `--prefer-vault`).
+- **In-coordinator vault validation & `tx-session.json` recovery safety:** Codex session-to-vault adoption now acquires locks in strict `L1 -> L2` order, re-verifies account/workspace identity and expected vault generation before writing, and protects concurrently updated vault credentials during both normal launch and `accsw repair --apply` (including legacy session journals).
+- **Unified `quotaDecision` visibility across CLI, TUI & Web:** Added consistent readiness status (`ready` / `wait` / `unknown`), limiting scope/model, reset countdown (marking estimated or missing reset timestamps), source, and stale indicators to `accsw list`, `accsw status`, TUI, and the Web Account Table.
+
 ## [1.2.1] — 2026-12-06
 
 ### Fixed

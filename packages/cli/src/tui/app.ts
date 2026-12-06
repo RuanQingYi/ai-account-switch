@@ -1,6 +1,6 @@
 import { ALL_PROVIDERS, type ProviderId, accountDisplayLabel } from '@accsw/core';
 import type { AccountSwitchManager, AccountWithUsage, SystemStateSnapshot } from '@accsw/providers';
-import { GLYPHS, formatQuotaCell } from '../format.js';
+import { GLYPHS, formatQuotaCell, formatQuotaDecisionPlain } from '../format.js';
 import {
   PALETTE,
   PROVIDER_THEME,
@@ -21,6 +21,16 @@ import {
 type TabKind = 'all' | ProviderId;
 const TABS: TabKind[] = ['all', 'claude', 'codex', 'antigravity'];
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+export function renderTuiDecisionSummary(
+  row: AccountWithUsage | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!row) return 'No account selected';
+  const label = accountDisplayLabel(row.account);
+  const text = formatQuotaDecisionPlain(row.quotaDecision, nowMs);
+  return text ? `${label}: ${text}` : `${label}: unknown`;
+}
 
 export async function runLiveTui(
   manager: AccountSwitchManager,
@@ -126,7 +136,15 @@ export async function runLiveTui(
         const f7 = hasMultiGroups
           ? fg(PALETTE.dim, '—')
           : formatQuotaCell(row.usage?.weekly, row.usage?.stale, { barSlots });
-        const line = `${cursor} ${activeMark} ${provCol} ${acctCol} ${planCol} ${f5} ${f7}`;
+        const qBadge =
+          row.quotaDecision?.status === 'ready'
+            ? fg(PALETTE.ok, '[RDY]')
+            : row.quotaDecision?.status === 'wait'
+              ? fg(PALETTE.err, '[WAIT]', { bold: true })
+              : row.quotaDecision?.status === 'unknown'
+                ? fg(PALETTE.warn, '[UNK]')
+                : '';
+        const line = `${cursor} ${activeMark} ${provCol} ${acctCol} ${planCol} ${f5} ${f7}${qBadge ? ` ${qBadge}` : ''}`;
         bodyLines.push(isSel ? `\x1b[48;2;30;38;62m${padEndVis(line, innerW - 2)}\x1b[0m` : line);
 
         if (hasMultiGroups) {
@@ -177,6 +195,16 @@ export async function runLiveTui(
       PALETTE.muted,
       '[Tab/1-4] Tab  [↑/↓/j/k] Select  [Enter] Switch  [r] Rotate  [R] Refresh  [o] Offline  [q] Quit',
     );
+    const selRow = rows[selectedIdx];
+    if (selRow?.quotaDecision) {
+      const decColor =
+        selRow.quotaDecision.status === 'ready'
+          ? PALETTE.ok
+          : selRow.quotaDecision.status === 'wait'
+            ? PALETTE.err
+            : PALETTE.warn;
+      out.push(`  ${fg(decColor, truncateVis(renderTuiDecisionSummary(selRow), cols - 4))}`);
+    }
     out.push(`  ${statusText}`);
     out.push(`  ${truncateVis(keys, cols - 4)}`);
     process.stdout.write(out.join('\n'));

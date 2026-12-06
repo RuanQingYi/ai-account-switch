@@ -45,6 +45,7 @@ export function getWindowLimits(
   weeklyResetsAt?: number;
   scopedUsed?: number;
   scopedResetsAt?: number;
+  scopedModelName?: string;
   worstMarginRemaining: number;
   fiveHourThreshold: number;
   weeklyThreshold: number;
@@ -72,6 +73,7 @@ export function getWindowLimits(
 
   let scopedUsed: number | undefined;
   let scopedResetsAt: number | undefined;
+  let scopedModelName: string | undefined;
   if (settings.model && usage.scopedModels?.length) {
     const targets = settings.model
       .split(',')
@@ -82,6 +84,7 @@ export function getWindowLimits(
         if (scopedUsed === undefined || m.usedPct > scopedUsed) {
           scopedUsed = m.usedPct;
           scopedResetsAt = m.resetsAt ? Date.parse(m.resetsAt) : undefined;
+          scopedModelName = m.name;
         }
       }
     }
@@ -120,6 +123,7 @@ export function getWindowLimits(
     weeklyResetsAt: Number.isFinite(weeklyResetsAt) ? weeklyResetsAt : undefined,
     scopedUsed,
     scopedResetsAt: Number.isFinite(scopedResetsAt) ? scopedResetsAt : undefined,
+    scopedModelName,
     worstMarginRemaining,
     fiveHourThreshold,
     weeklyThreshold,
@@ -442,7 +446,7 @@ export function summarizeQuotaDecision(
   if (limits.scopedUsed !== undefined) {
     candidates.push({
       window: 'scopedModel',
-      scope: settings.model ?? 'scoped-model',
+      scope: limits.scopedModelName ?? settings.model ?? 'scoped-model',
       usedPct: limits.scopedUsed,
       thresholdPct: limits.weeklyThreshold,
       margin: limits.weeklyThreshold - limits.scopedUsed,

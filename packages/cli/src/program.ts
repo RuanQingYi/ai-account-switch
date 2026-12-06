@@ -101,7 +101,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
   program
     .name('accsw')
     .description('AI Account Switch — unified manager for Claude Code, OpenAI Codex, and Antigravity')
-    .version('1.2.1')
+    .version('1.2.2')
     .addHelpText(
       'beforeAll',
       () =>
