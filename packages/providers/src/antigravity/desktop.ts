@@ -13,6 +13,7 @@ import {
   createOsSecurityBackend,
   ensurePrivateDir,
   getDesktopSnapshotsDir,
+  getLocksDir,
 } from '@accsw/core';
 import { restoreAccountUuid } from './identity.js';
 
@@ -33,6 +34,33 @@ export interface DesktopProcessCheck {
   pids: number[];
   verified: boolean;
   error?: string;
+}
+
+export interface RollbackReport {
+  complete: boolean;
+  restored: string[];
+  removed: string[];
+  failed: Array<{ path: string; code: string }>;
+}
+
+export function getDesktopBeforeImagePath(home: string, accountId: string): string {
+  const hash = crypto.createHash('sha256').update(accountId, 'utf8').digest('hex').slice(0, 16);
+  return path.join(getLocksDir(home), `before-desktop-${hash}.enc`);
+}
+
+export function inspectDesktopSnapshotState(
+  home: string,
+  accountId: string,
+): 'encrypted' | 'legacy_plaintext' | 'mixed' | 'none' {
+  const snapDir = path.join(getDesktopSnapshotsDir(home), 'antigravity', accountId);
+  if (!fs.existsSync(snapDir)) return 'none';
+  const entries = fs.readdirSync(snapDir);
+  if (entries.length === 0) return 'none';
+  const hasEnc = entries.includes(SNAPSHOT_ENC_FILENAME);
+  const hasOther = entries.some((name) => name !== SNAPSHOT_ENC_FILENAME);
+  if (hasEnc && hasOther) return 'mixed';
+  if (hasEnc) return 'encrypted';
+  return 'legacy_plaintext';
 }
 
 interface DesktopSnapshotFileEntry {
@@ -337,10 +365,24 @@ function desktopTargetPath(configDir: string, relPath: string): string {
   return path.join(configDir, ...relPath.split('/'));
 }
 
+async function assertConfigDirNotSymlink(configDir: string): Promise<void> {
+  const rootStat = await fsp.lstat(configDir).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (rootStat && rootStat.isSymbolicLink()) {
+    throw new AccswError(
+      'state_conflict',
+      `Refusing to operate on symlinked Desktop config directory: ${configDir}`,
+    );
+  }
+}
+
 async function captureBeforeImage(
   configDir: string,
   relPaths: string[],
 ): Promise<Map<string, Buffer | null>> {
+  await assertConfigDirNotSymlink(configDir);
   const before = new Map<string, Buffer | null>();
   for (const rel of relPaths) {
     await assertNoSymlinkPath(configDir, rel);
@@ -364,14 +406,155 @@ async function captureBeforeImage(
   return before;
 }
 
-async function rollbackBeforeImage(before: Map<string, Buffer | null>): Promise<void> {
-  for (const [dst, original] of before.entries()) {
-    if (original === null) {
-      await fsp.unlink(dst).catch(() => {});
-    } else {
-      await atomicWriteFile(dst, original, 0o600).catch(() => {});
+async function persistEncryptedBeforeImage(
+  home: string,
+  accountId: string,
+  before: Map<string, Buffer | null>,
+  osSecurity?: OsSecurityBackend,
+): Promise<string> {
+  const blobPath = getDesktopBeforeImagePath(home, accountId);
+  const serializedEntries = Array.from(before.entries()).map(([dst, buf]) => ({
+    dst,
+    dataBase64: buf ? buf.toString('base64') : null,
+  }));
+  const vault = new EncryptedVault(home, osSecurity ?? createOsSecurityBackend());
+  const sealed = await vault.sealBuffer(
+    'antigravity-desktop-before',
+    accountId,
+    Buffer.from(JSON.stringify({ version: 1, accountId, entries: serializedEntries }), 'utf8'),
+  );
+  await atomicWriteFile(blobPath, `${sealed}\n`, 0o600);
+  return blobPath;
+}
+
+async function rollbackBeforeImage(
+  before: Map<string, Buffer | null>,
+  onBeforeRollbackWrite?: (dst: string) => void | Promise<void>,
+): Promise<RollbackReport> {
+  const restored: string[] = [];
+  const removed: string[] = [];
+  const failed: Array<{ path: string; code: string }> = [];
+
+  for (const [dst, original] of Array.from(before.entries()).reverse()) {
+    try {
+      if (onBeforeRollbackWrite) {
+        await onBeforeRollbackWrite(dst);
+      }
+      if (original === null) {
+        await fsp.unlink(dst).catch((err: NodeJS.ErrnoException) => {
+          if (err?.code !== 'ENOENT') throw err;
+        });
+        if (fs.existsSync(dst)) {
+          throw Object.assign(new Error('File still exists after rollback unlink'), {
+            code: 'EEXIST',
+          });
+        }
+        removed.push(dst);
+      } else {
+        await atomicWriteFile(dst, original, 0o600);
+        const readBack = await fsp.readFile(dst);
+        const expectedHash = crypto.createHash('sha256').update(original).digest('hex');
+        const actualHash = crypto.createHash('sha256').update(readBack).digest('hex');
+        if (actualHash !== expectedHash) {
+          throw Object.assign(new Error('Rollback verification hash mismatch'), {
+            code: 'CHECKSUM_MISMATCH',
+          });
+        }
+        restored.push(dst);
+      }
+    } catch (err: unknown) {
+      const code =
+        (err as { code?: string })?.code ??
+        (err instanceof Error ? err.name : 'ROLLBACK_ERROR');
+      failed.push({ path: dst, code });
     }
   }
+
+  return {
+    complete: failed.length === 0,
+    restored,
+    removed,
+    failed,
+  };
+}
+
+export async function migrateLegacyDesktopSnapshot(
+  home: string,
+  accountId: string,
+  opts?: { osSecurity?: OsSecurityBackend },
+): Promise<{ migrated: boolean; cleanedPlaintext: boolean; warnings: string[] }> {
+  const snapDir = path.join(getDesktopSnapshotsDir(home), 'antigravity', accountId);
+  const encPath = path.join(snapDir, SNAPSHOT_ENC_FILENAME);
+  const warnings: string[] = [];
+  const state = inspectDesktopSnapshotState(home, accountId);
+  if (state === 'none' || state === 'encrypted') {
+    return { migrated: false, cleanedPlaintext: true, warnings };
+  }
+
+  const vault = new EncryptedVault(home, opts?.osSecurity ?? createOsSecurityBackend());
+  if (state === 'legacy_plaintext') {
+    const legacyFiles: DesktopSnapshotFileEntry[] = [];
+    for (const file of AUTH_FILES) {
+      await collectFilesNoSymlink(snapDir, file, legacyFiles);
+    }
+    for (const dir of AUTH_DIRS) {
+      await collectFilesNoSymlink(snapDir, dir, legacyFiles);
+    }
+    if (legacyFiles.length === 0) {
+      return { migrated: false, cleanedPlaintext: true, warnings };
+    }
+    const manifest: DesktopSnapshotManifest = {
+      version: 1,
+      accountId,
+      createdAt: new Date().toISOString(),
+      files: legacyFiles,
+    };
+    const sealed = await vault.sealBuffer(
+      'antigravity-desktop',
+      accountId,
+      Buffer.from(JSON.stringify(manifest), 'utf8'),
+    );
+    await atomicWriteFile(encPath, `${sealed}\n`, 0o600);
+  }
+
+  // Verify encrypted snapshot decrypts & every file SHA-256 validates before removing plaintext
+  const verifiedRaw = await fsp.readFile(encPath, 'utf8');
+  const verifiedPlain = await vault.unsealBuffer('antigravity-desktop', accountId, verifiedRaw);
+  const verifiedManifest = JSON.parse(verifiedPlain.toString('utf8')) as DesktopSnapshotManifest;
+  if (
+    !verifiedManifest ||
+    verifiedManifest.version !== 1 ||
+    verifiedManifest.accountId !== accountId ||
+    !Array.isArray(verifiedManifest.files)
+  ) {
+    throw new AccswError('vault_error', `Migrated Desktop snapshot failed verification for ${accountId}`);
+  }
+  for (const entry of verifiedManifest.files) {
+    assertSafeRelPath(entry.relPath);
+    const actualHash = crypto
+      .createHash('sha256')
+      .update(Buffer.from(entry.contentBase64, 'base64'))
+      .digest('hex');
+    if (actualHash !== entry.sha256) {
+      throw new AccswError('vault_error', `Migrated Desktop snapshot SHA mismatch for ${entry.relPath}`);
+    }
+  }
+
+  let cleanedPlaintext = true;
+  const entries = await fsp.readdir(snapDir).catch(() => []);
+  for (const name of entries) {
+    if (name === SNAPSHOT_ENC_FILENAME) continue;
+    try {
+      await fsp.rm(path.join(snapDir, name), { recursive: true, force: true });
+    } catch (err) {
+      cleanedPlaintext = false;
+      warnings.push(
+        `Encrypted Desktop snapshot saved, but could not remove legacy plaintext entry "${name}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return { migrated: true, cleanedPlaintext, warnings };
 }
 
 export async function snapshotAgyDesktopProfile(
@@ -381,6 +564,7 @@ export async function snapshotAgyDesktopProfile(
 ): Promise<boolean> {
   const configDir = opts?.configDir ?? getAgyDesktopConfigDir();
   if (!fs.existsSync(configDir)) return false;
+  await assertConfigDirNotSymlink(configDir);
 
   const files: DesktopSnapshotFileEntry[] = [];
   for (const file of AUTH_FILES) {
@@ -454,9 +638,11 @@ export async function restoreAgyDesktopProfile(opts: {
   osSecurity?: OsSecurityBackend;
   configDir?: string;
   onBeforeFileWrite?: (relPath: string, dst: string) => void | Promise<void>;
+  onBeforeRollbackWrite?: (dst: string) => void | Promise<void>;
 }): Promise<void> {
   const configDir = opts.configDir ?? getAgyDesktopConfigDir();
   if (!fs.existsSync(configDir)) return;
+  await assertConfigDirNotSymlink(configDir);
 
   const snapDir = path.join(getDesktopSnapshotsDir(opts.home), 'antigravity', opts.accountId);
   const encPath = path.join(snapDir, SNAPSHOT_ENC_FILENAME);
@@ -510,6 +696,12 @@ export async function restoreAgyDesktopProfile(opts: {
       configDir,
       decodedFiles.map((f) => f.relPath),
     );
+    const beforeBlobPath = await persistEncryptedBeforeImage(
+      opts.home,
+      opts.accountId,
+      beforeImage,
+      opts.osSecurity,
+    );
     try {
       for (const file of decodedFiles) {
         await assertNoSymlinkPath(configDir, file.relPath);
@@ -518,9 +710,18 @@ export async function restoreAgyDesktopProfile(opts: {
         }
         await atomicWriteFile(file.dst, file.data, 0o600);
       }
+      await fsp.unlink(beforeBlobPath).catch(() => {});
     } catch (err) {
-      await rollbackBeforeImage(beforeImage);
-      throw err;
+      const rb = await rollbackBeforeImage(beforeImage, opts.onBeforeRollbackWrite);
+      if (rb.complete) {
+        await fsp.unlink(beforeBlobPath).catch(() => {});
+        throw err;
+      }
+      throw new AccswError(
+        'credential_write_failed',
+        `Desktop profile restore failed and rollback was incomplete (${rb.failed.map((f) => `${path.basename(f.path)}:${f.code}`).join(', ')}); encrypted before-image preserved at ${beforeBlobPath}.`,
+        { cause: err },
+      );
     }
   } else if (hasLegacySnap) {
     // Backward-compatible read of legacy plaintext snapshots with strict symlink & rollback safety
@@ -535,6 +736,12 @@ export async function restoreAgyDesktopProfile(opts: {
       configDir,
       legacyFiles.map((f) => f.relPath),
     );
+    const beforeBlobPath = await persistEncryptedBeforeImage(
+      opts.home,
+      opts.accountId,
+      beforeImage,
+      opts.osSecurity,
+    );
     try {
       for (const file of legacyFiles) {
         await assertNoSymlinkPath(configDir, file.relPath);
@@ -544,9 +751,18 @@ export async function restoreAgyDesktopProfile(opts: {
         }
         await atomicWriteFile(dst, Buffer.from(file.contentBase64, 'base64'), 0o600);
       }
+      await fsp.unlink(beforeBlobPath).catch(() => {});
     } catch (err) {
-      await rollbackBeforeImage(beforeImage);
-      throw err;
+      const rb = await rollbackBeforeImage(beforeImage, opts.onBeforeRollbackWrite);
+      if (rb.complete) {
+        await fsp.unlink(beforeBlobPath).catch(() => {});
+        throw err;
+      }
+      throw new AccswError(
+        'credential_write_failed',
+        `Desktop profile restore failed and rollback was incomplete (${rb.failed.map((f) => `${path.basename(f.path)}:${f.code}`).join(', ')}); encrypted before-image preserved at ${beforeBlobPath}.`,
+        { cause: err },
+      );
     }
   } else {
     // Clear stale credential-user-scope and sync app_storage onboarding email

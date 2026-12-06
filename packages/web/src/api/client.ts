@@ -161,6 +161,7 @@ export interface MigrateReport {
 }
 
 export interface DoctorReport {
+  schemaVersion?: number;
   timestamp: string;
   platform: string;
   osSecurityKind: string;

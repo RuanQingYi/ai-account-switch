@@ -793,4 +793,106 @@ describe('AntigravityAdapter', () => {
     expect(await fsp.readFile(realBrainFile, 'utf8')).toBe('real-brain-data');
     expect(await fsp.readFile(realConvFile, 'utf8')).toBe('real-conv-data');
   });
+
+  it('DT-01 & ID-01: preserves encrypted before-image when rollback fails and enforces strict missing_project_id & assurance levels', async () => {
+    const { getDesktopBeforeImagePath, restoreAgyDesktopProfile, snapshotAgyDesktopProfile } =
+      await import('../../packages/providers/src/antigravity/desktop.js');
+    const { verifyAntigravityCredentialMatchesAccount } = await import(
+      '../../packages/providers/src/antigravity/index.js'
+    );
+    const { parseAgyCredential: parseCred } = await import(
+      '../../packages/providers/src/antigravity/storage.js'
+    );
+
+    // ID-01: missing projectId on GCP account rejects; missing sub falls back with legacy_unverified; matching sub -> verified
+    const makeJwt = (payload: Record<string, unknown>) =>
+      `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+
+    const gcpAcc = {
+      id: 'ag_gcp',
+      provider: 'antigravity' as const,
+      slot: 1,
+      email: 'dev@gmail.com',
+      authMethod: 'gcp',
+      externalIds: { projectId: 'prod-proj-1' },
+      addedAt: '2026-12-01T00:00:00Z',
+    };
+    const gcpCredMissingProj = parseCred(
+      JSON.stringify({
+        token: { access_token: 'ya29.x', token_type: 'Bearer', refresh_token: '1//x' },
+        auth_method: 'gcp',
+        id_token_email: 'dev@gmail.com',
+      }),
+    );
+    expect(verifyAntigravityCredentialMatchesAccount(gcpCredMissingProj, gcpAcc)).toEqual({
+      ok: false,
+      reason: 'missing_project_id',
+    });
+
+    const consumerSubAcc = {
+      id: 'ag_sub',
+      provider: 'antigravity' as const,
+      slot: 1,
+      email: 'u@gmail.com',
+      authMethod: 'consumer',
+      externalIds: { sub: 'sub-123' },
+      addedAt: '2026-12-01T00:00:00Z',
+    };
+    const noSubCred = parseCred(
+      JSON.stringify({
+        token: { access_token: 'ya29.x', token_type: 'Bearer', refresh_token: '1//x' },
+        auth_method: 'consumer',
+        id_token_email: 'u@gmail.com',
+      }),
+    );
+    expect(verifyAntigravityCredentialMatchesAccount(noSubCred, consumerSubAcc)).toEqual({
+      ok: true,
+      assurance: 'legacy_unverified',
+    });
+    const verifiedCred = parseCred(
+      JSON.stringify({
+        token: { access_token: 'ya29.x', token_type: 'Bearer', refresh_token: '1//x' },
+        auth_method: 'consumer',
+        id_token: makeJwt({ email: 'u@gmail.com', sub: 'sub-123' }),
+      }),
+    );
+    expect(verifyAntigravityCredentialMatchesAccount(verifiedCred, consumerSubAcc)).toEqual({
+      ok: true,
+      assurance: 'verified',
+    });
+
+    // DT-01: double fault (restore fails on file 2 AND rollback fails) keeps encrypted before-image blob
+    const home = path.join(getAccswHome(), 'agy-dt01-test');
+    const configDir = path.join(home, 'desktop-config');
+    await fsp.mkdir(configDir, { recursive: true });
+    await fsp.writeFile(path.join(configDir, 'Cookies'), 'ORIG_COOKIES', 'utf8');
+    await fsp.writeFile(path.join(configDir, 'Preferences'), '{"orig":true}', 'utf8');
+
+    const sec = new MemoryOsSecurityBackend();
+    await snapshotAgyDesktopProfile(home, 'acct_dt01', { osSecurity: sec, configDir });
+
+    let writeIdx = 0;
+    await expect(
+      restoreAgyDesktopProfile({
+        home,
+        accountId: 'acct_dt01',
+        isGcp: false,
+        allAccountIds: ['acct_dt01'],
+        osSecurity: sec,
+        configDir,
+        onBeforeFileWrite: () => {
+          writeIdx += 1;
+          if (writeIdx === 2) throw new Error('restore disk failure');
+        },
+        onBeforeRollbackWrite: () => {
+          throw Object.assign(new Error('EACCES during rollback'), { code: 'EACCES' });
+        },
+      }),
+    ).rejects.toThrow(/rollback was incomplete/i);
+
+    const beforeBlob = getDesktopBeforeImagePath(home, 'acct_dt01');
+    const rawBefore = await fsp.readFile(beforeBlob, 'utf8');
+    expect(rawBefore.startsWith('accsw-vault:v2:')).toBe(true);
+    expect(rawBefore).not.toContain('ORIG_COOKIES');
+  });
 });

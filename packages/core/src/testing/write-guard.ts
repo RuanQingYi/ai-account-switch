@@ -77,8 +77,19 @@ export function addAllowedTestRoot(root: string): void {
   }
 }
 
-function resolveRealTarget(targetPath: string): string {
+function resolveRealTarget(targetPath: string, allowLeafSymlink = false): string {
   const abs = path.resolve(targetPath);
+  if (allowLeafSymlink) {
+    try {
+      const lst = fs.lstatSync(abs);
+      if (lst.isSymbolicLink()) {
+        const realParent = resolveRealTarget(path.dirname(abs), false);
+        return path.join(realParent, path.basename(abs));
+      }
+    } catch {
+      // fall through
+    }
+  }
   const trailing: string[] = [];
   let cursor = abs;
 
@@ -97,13 +108,25 @@ function resolveRealTarget(targetPath: string): string {
   }
 }
 
+const LINK_SAFE_OPERATIONS = new Set([
+  'fs.unlinkSync',
+  'fs.unlink',
+  'fs.promises.unlink',
+  'fs.rmdirSync',
+  'fs.rmdir',
+  'fs.promises.rmdir',
+  'fs.rmSync',
+  'fs.rm',
+  'fs.promises.rm',
+]);
+
 export function assertPathSafeToWrite(targetPath: unknown, operation: string): void {
   if (!installed) return;
   if (typeof targetPath !== 'string' && !(targetPath instanceof URL)) return;
   const strPath = targetPath instanceof URL ? targetPath.pathname : targetPath;
   if (!strPath) return;
 
-  const realPath = resolveRealTarget(strPath);
+  const realPath = resolveRealTarget(strPath, LINK_SAFE_OPERATIONS.has(operation));
   const realProtected = protectedRoots.some((root) => isWithinOrEqual(realPath, root));
   const realAllowed = allowedRoots.some((root) => isWithinOrEqual(realPath, root));
 

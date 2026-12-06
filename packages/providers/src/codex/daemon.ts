@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { AccswError, type SwitchImpact, atomicWriteFile, ensurePrivateDir, getSessionsDir } from '@accsw/core';
+import { AccswError, type SwitchImpact, atomicWriteFile, ensurePrivateDir, getAccountSessionDir } from '@accsw/core';
 
 const execFileAsync = promisify(execFile);
 
@@ -126,8 +126,7 @@ export async function launchCodexSession(opts: {
   codexHomeDefault: string;
   executable?: string;
 }): Promise<number> {
-  const safeId = opts.accountId.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const sessionHome = path.join(getSessionsDir(opts.home), 'codex', safeId);
+  const sessionHome = getAccountSessionDir(opts.home, 'codex', opts.accountId);
   await ensurePrivateDir(sessionHome);
   await atomicWriteFile(path.join(sessionHome, 'auth.json'), opts.authRaw, 0o600);
 

@@ -77,6 +77,7 @@ export function createAccswApp(opts: CreateAppOptions): {
   let timer: NodeJS.Timeout | null = null;
   let generation = 0;
   let activeTick: Promise<void> | null = null;
+  let pendingReschedule = false;
   const autoSwitchEvents: AutoSwitchEvent[] = [];
 
   const clearScheduledTimer = () => {
@@ -128,7 +129,12 @@ export function createAccswApp(opts: CreateAppOptions): {
         // background tick never throws unhandled
       } finally {
         activeTick = null;
-        if (gen === generation && runtime.autoSwitchRunning) {
+        if (!runtime.autoSwitchRunning) {
+          pendingReschedule = false;
+        } else if (pendingReschedule) {
+          pendingReschedule = false;
+          runSingleFlightTick(generation);
+        } else if (gen === generation) {
           scheduleNext(gen);
         }
       }
@@ -143,7 +149,14 @@ export function createAccswApp(opts: CreateAppOptions): {
       clearScheduledTimer();
       runtime.autoSwitchRunning = running;
       if (running) {
-        runSingleFlightTick(generation);
+        if (activeTick) {
+          pendingReschedule = true;
+        } else {
+          pendingReschedule = false;
+          runSingleFlightTick(generation);
+        }
+      } else {
+        pendingReschedule = false;
       }
     },
   };
@@ -151,6 +164,29 @@ export function createAccswApp(opts: CreateAppOptions): {
   // Global security headers for all responses
   app.use('*', async (c, next) => {
     applyCommonSecurityHeaders(c, { isApi: c.req.path.startsWith('/api/') });
+    await next();
+  });
+
+  // Enforce 1 MB JSON payload size limit on local API routes before parsing
+  app.use('/api/v1/*', async (c, next) => {
+    const maxBytes = 1_048_576;
+    const cl = Number(c.req.header('content-length') ?? '0');
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return c.json(
+        { error: { code: 'payload_too_large', message: 'Request body exceeds 1 MB limit' } },
+        413,
+      );
+    }
+    const method = c.req.method.toUpperCase();
+    if (method === 'POST' || method === 'PATCH' || method === 'PUT') {
+      const buf = await c.req.raw.clone().arrayBuffer();
+      if (buf.byteLength > maxBytes) {
+        return c.json(
+          { error: { code: 'payload_too_large', message: 'Request body exceeds 1 MB limit' } },
+          413,
+        );
+      }
+    }
     await next();
   });
 

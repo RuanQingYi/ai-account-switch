@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +23,18 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm run build
       - run: npm run typecheck
       - run: npm test
+      - name: Clean tarball smoke test
+        shell: bash
+        run: |
+          tarball="$(npm pack | tail -n 1)"
+          smoke_dir="$(mktemp -d)"
+          smoke_home="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir" "$smoke_home" "$tarball"' EXIT
+          npm install --prefix "$smoke_dir" --no-save "$tarball"
+          ACCSW_HOME="$smoke_home" ACCSW_VAULT_KEY_MODE=file "$smoke_dir/node_modules/.bin/accsw" --version
+          ACCSW_HOME="$smoke_home" ACCSW_VAULT_KEY_MODE=file "$smoke_dir/node_modules/.bin/accsw" --help >/dev/null
+          ACCSW_HOME="$smoke_home" ACCSW_VAULT_KEY_MODE=file "$smoke_dir/node_modules/.bin/accsw" doctor --json >/dev/null

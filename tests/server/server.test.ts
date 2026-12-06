@@ -1,8 +1,8 @@
 import path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { MemoryOsSecurityBackend, getAccswHome } from '../../packages/core/src/index.js';
 import { AccountSwitchManager } from '../../packages/providers/src/index.js';
-import { startLocalServer } from '../../packages/server/src/index.js';
+import { createAccswApp, startLocalServer } from '../../packages/server/src/index.js';
 
 describe('@accsw/server', () => {
   let closeServer: (() => Promise<void>) | null = null;
@@ -199,8 +199,85 @@ describe('@accsw/server', () => {
         body: JSON.stringify({ running: true }),
       });
       expect(toggleOn.status).toBe(200);
+
+      // 7. WEB-02: Oversized API body -> 413; error secrets -> redacted
+      const tooBig = await fetch(`${started.url}/api/v1/settings`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Accsw-Token': started.sessionToken,
+        },
+        body: JSON.stringify({ padding: 'x'.repeat(1_100_000) }),
+      });
+      expect(tooBig.status).toBe(413);
+
+      const errSpy = vi
+        .spyOn(mgr, 'switchAccount')
+        .mockRejectedValueOnce(new Error('failed with sk-ant-api03-SUPERSECRETKEY999'));
+      const redactedResp = await fetch(`${started.url}/api/v1/switch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Accsw-Token': started.sessionToken,
+        },
+        body: JSON.stringify({ provider: 'claude', accountId: 'missing' }),
+      });
+      errSpy.mockRestore();
+      expect(redactedResp.status).toBe(500);
+      const errText = await redactedResp.text();
+      expect(errText).not.toContain('sk-ant-api03-SUPERSECRETKEY999');
+      expect(errText).toContain('[REDACTED]');
     } finally {
       await started.close();
+    }
+  });
+
+  it('SC-01: preserves pending restart when auto-switch toggles start -> stop -> start while a tick is in-flight', async () => {
+    const mgr = new AccountSwitchManager({
+      home: path.join(getAccswHome(), 'server-sc01-test'),
+      osSecurity: new MemoryOsSecurityBackend(),
+    });
+
+    let resolveTick1!: () => void;
+    let tickCalls = 0;
+    const tickSpy = vi.spyOn(mgr, 'runAutoSwitchTick').mockImplementation(async () => {
+      tickCalls += 1;
+      if (tickCalls === 1) {
+        await new Promise<void>((r) => {
+          resolveTick1 = r;
+        });
+      }
+      return [];
+    });
+
+    const { app, sessionToken, stopBackground } = createAccswApp({ manager: mgr });
+    try {
+      const postToggle = (running: boolean) =>
+        app.request('/api/v1/autoswitch/toggle', {
+          method: 'POST',
+          headers: {
+            Host: '127.0.0.1:47821',
+            'Content-Type': 'application/json',
+            'X-Accsw-Token': sessionToken,
+          },
+          body: JSON.stringify({ running }),
+        });
+
+      await postToggle(true);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(tickCalls).toBe(1);
+
+      // Stop and immediately restart while tick #1 is still active
+      await postToggle(false);
+      await postToggle(true);
+      expect(tickCalls).toBe(1);
+
+      resolveTick1();
+      await new Promise((r) => setTimeout(r, 25));
+      expect(tickCalls).toBe(2);
+    } finally {
+      tickSpy.mockRestore();
+      await stopBackground();
     }
   });
 });

@@ -7,4 +7,5 @@ export * from './http-client.js';
 export * from './registry.js';
 export * from './usage-store.js';
 export * from './auto-switch.js';
+export * from './redact.js';
 export * from './testing/write-guard.js';
