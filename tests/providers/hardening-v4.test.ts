@@ -1524,6 +1524,13 @@ describe('Final Hardening Review V4 (A01–A03, T01–T12 & T22–T32)', () => {
           JSON.stringify({ primaryApiKey: 'sk-ant-api03-v4claude_secret_3' }),
           'utf8',
         );
+        if (process.platform === 'darwin') {
+          await sb.mgr.osSecurity.writeCredential(
+            'Claude Code',
+            process.env.USER || 'claude',
+            'sk-ant-api03-v4claude_secret_3',
+          );
+        }
         return {
           provider: 'codex',
           switched: false,
@@ -1543,6 +1550,11 @@ describe('Final Hardening Review V4 (A01–A03, T01–T12 & T22–T32)', () => {
         await fsp.readFile(path.join(sb.claudeDir, '.claude.json'), 'utf8'),
       ) as { primaryApiKey?: string };
       expect(liveClaude.primaryApiKey).toBe('sk-ant-api03-v4claude_secret_3');
+      if (process.platform === 'darwin') {
+        expect(
+          await sb.mgr.osSecurity.readCredential('Claude Code', process.env.USER || 'claude'),
+        ).toBe('sk-ant-api03-v4claude_secret_3');
+      }
 
       const jRes = await readValidatedTxJournal(sb.home, 'preset');
       expect(jRes.status).toBe('valid');
