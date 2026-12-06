@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -31,6 +32,7 @@ jobs:
         with:
           subject-path: accsw-*.tgz
       - name: Upload release asset
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
@@ -38,3 +40,19 @@ jobs:
             accsw-*.tgz
             SHA256SUMS.txt
           generate_release_notes: true
+      - name: Upgrade npm for OIDC Trusted Publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+      - name: Publish to npm (OIDC Trusted Publishing)
+        run: |
+          rm -f accsw-*.tgz SHA256SUMS.txt
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if npm view "accsw@${PKG_VERSION}" version >/dev/null 2>&1; then
+            echo "accsw@${PKG_VERSION} is already published on npm; skipping publish."
+            exit 0
+          fi
+          case "$PKG_VERSION" in
+            *-*) npm publish --provenance --access public --tag next ;;
+            *) npm publish --provenance --access public ;;
+          esac
