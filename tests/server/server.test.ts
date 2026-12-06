@@ -264,8 +264,7 @@ describe('@accsw/server', () => {
         });
 
       await postToggle(true);
-      await new Promise((r) => setTimeout(r, 10));
-      expect(tickCalls).toBe(1);
+      await vi.waitFor(() => expect(tickCalls).toBe(1), { timeout: 3_000 });
 
       // Stop and immediately restart while tick #1 is still active
       await postToggle(false);
@@ -273,8 +272,7 @@ describe('@accsw/server', () => {
       expect(tickCalls).toBe(1);
 
       resolveTick1();
-      await new Promise((r) => setTimeout(r, 25));
-      expect(tickCalls).toBe(2);
+      await vi.waitFor(() => expect(tickCalls).toBe(2), { timeout: 3_000 });
     } finally {
       tickSpy.mockRestore();
       await stopBackground();

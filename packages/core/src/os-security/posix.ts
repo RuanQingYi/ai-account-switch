@@ -108,6 +108,7 @@ export function buildSecurityInteractiveAddCommand(opts: {
   secretHex: string;
   keychainPath?: string;
   trustedAppPaths?: string[];
+  updateInPlace?: boolean;
 }): string {
   assertSafeKeychainField(opts.service, 'service');
   assertSafeKeychainField(opts.user, 'account');
@@ -118,25 +119,33 @@ export function buildSecurityInteractiveAddCommand(opts: {
     assertSafeKeychainField(opts.keychainPath, 'keychainPath');
   }
 
-  const trusted = new Set<string>(['/usr/bin/security']);
-  for (const t of opts.trustedAppPaths ?? []) {
-    assertSafeKeychainField(t, 'trustedAppPath');
-    trusted.add(t);
+  const parts = ['add-generic-password'];
+  if (opts.updateInPlace) {
+    // Updating existing item with -U only calls SecKeychainItemModifyContent when no -T/-A ACL flags are passed,
+    // preserving existing ACL without triggering SecKeychainItemSetAccess GUI authorization prompts.
+    parts.push('-U');
   }
 
-  const parts = [
-    'add-generic-password',
-    '-U',
+  parts.push(
     '-s',
     quoteSecurityToken(opts.service),
     '-a',
     quoteSecurityToken(opts.user),
     '-X',
     opts.secretHex,
-  ];
-  for (const appPath of trusted) {
-    parts.push('-T', quoteSecurityToken(appPath));
+  );
+
+  if (!opts.updateInPlace) {
+    const trusted = new Set<string>(['/usr/bin/security']);
+    for (const t of opts.trustedAppPaths ?? []) {
+      assertSafeKeychainField(t, 'trustedAppPath');
+      trusted.add(t);
+    }
+    for (const appPath of trusted) {
+      parts.push('-T', quoteSecurityToken(appPath));
+    }
   }
+
   if (opts.keychainPath) {
     parts.push(quoteSecurityToken(opts.keychainPath));
   }
@@ -327,6 +336,31 @@ export class PosixOsSecurityBackend implements OsSecurityBackend {
     }
   }
 
+  private async macOsItemExists(service: string, user: string): Promise<boolean> {
+    const args = ['find-generic-password', '-s', service, '-a', user];
+    if (this.keychainPath) {
+      assertSafeKeychainField(this.keychainPath, 'keychainPath');
+      args.push(this.keychainPath);
+    }
+    try {
+      await this.execRunner('/usr/bin/security', args, { timeout: 5000 });
+      return true;
+    } catch (err) {
+      if (isMacOsItemNotFound(err)) {
+        return false;
+      }
+      const e = err as { stderr?: unknown; message?: unknown };
+      const detail = sanitizeSecurityErrorText(
+        String(e?.stderr || e?.message || 'macOS Keychain lookup unavailable'),
+      ).trim();
+      throw new AccswError(
+        'credential_error',
+        `macOS Keychain lookup failed: ${detail || 'Keychain unavailable'}`,
+        { cause: err },
+      );
+    }
+  }
+
   async readCredential(service: string, user: string): Promise<string | null> {
     const res = await this.readCredentialStatus(service, user);
     return res.status === 'found' ? res.value : null;
@@ -337,33 +371,53 @@ export class PosixOsSecurityBackend implements OsSecurityBackend {
     assertSafeKeychainField(user, 'account');
     if (this.platform === 'darwin') {
       const secretHex = Buffer.from(secret, 'utf8').toString('hex');
-      const cmd = buildSecurityInteractiveAddCommand({
-        service,
-        user,
-        secretHex,
-        keychainPath: this.keychainPath,
-        trustedAppPaths: this.resolveTrustedAppsForService(service),
-      });
+      const runInteractiveAdd = async (updateInPlace: boolean): Promise<void> => {
+        const cmd = buildSecurityInteractiveAddCommand({
+          service,
+          user,
+          secretHex,
+          keychainPath: this.keychainPath,
+          trustedAppPaths: updateInPlace ? undefined : this.resolveTrustedAppsForService(service),
+          updateInPlace,
+        });
 
-      const res = await this.spawnRunner('/usr/bin/security', ['-i'], `${cmd}\n`, 8000).catch(
-        (err) => {
-          const msg = sanitizeSecurityErrorText(
-            err instanceof Error ? err.message : String(err),
-            secret,
-            secretHex,
-          );
-          throw new AccswError('credential_error', `macOS Keychain write failed: ${msg}`, {
-            cause: err,
-          });
-        },
-      );
-
-      const stderrClean = sanitizeSecurityErrorText(res.stderr.trim(), secret, secretHex);
-      if (res.code !== 0 || stderrClean.length > 0) {
-        throw new AccswError(
-          'credential_error',
-          `macOS Keychain write failed (exit ${res.code ?? 'null'}): ${stderrClean || 'security interactive command error'}`,
+        const res = await this.spawnRunner('/usr/bin/security', ['-i'], `${cmd}\n`, 8000).catch(
+          (err) => {
+            const msg = sanitizeSecurityErrorText(
+              err instanceof Error ? err.message : String(err),
+              secret,
+              secretHex,
+            );
+            throw new AccswError('credential_error', `macOS Keychain write failed: ${msg}`, {
+              cause: err,
+            });
+          },
         );
+
+        const stderrClean = sanitizeSecurityErrorText(res.stderr.trim(), secret, secretHex);
+        if (res.code !== 0 || stderrClean.length > 0) {
+          throw new AccswError(
+            'credential_error',
+            `macOS Keychain write failed (exit ${res.code ?? 'null'}): ${stderrClean || 'security interactive command error'}`,
+          );
+        }
+      };
+
+      const exists = await this.macOsItemExists(service, user);
+      if (exists) {
+        await runInteractiveAdd(true);
+        return;
+      }
+
+      try {
+        await runInteractiveAdd(false);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/already exists|errSecDuplicateItem|-25299/i.test(msg)) {
+          await runInteractiveAdd(true);
+          return;
+        }
+        throw err;
       }
       return;
     }

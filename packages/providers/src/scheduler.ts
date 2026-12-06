@@ -32,6 +32,7 @@ export class SharedAutoSwitchScheduler {
   private tickTimer: NodeJS.Timeout | null = null;
   private standbyTimer: NodeJS.Timeout | null = null;
   private activeTick: Promise<void> | null = null;
+  private acquireInFlight: Promise<void> | null = null;
   private pendingImmediate = false;
   private ownerHandle: OsLockHandle | null = null;
 
@@ -70,7 +71,7 @@ export class SharedAutoSwitchScheduler {
   }
 
   public async stop(): Promise<void> {
-    this.generation += 1;
+    const stopGen = ++this.generation;
     this.running = false;
     this.pendingImmediate = false;
     this.clearTimers();
@@ -78,7 +79,13 @@ export class SharedAutoSwitchScheduler {
     if (this.activeTick) {
       await this.activeTick.catch(() => {});
     }
-    await this.releaseOwnership();
+    if (this.acquireInFlight) {
+      await this.acquireInFlight.catch(() => {});
+    }
+    // Only release ownership if a subsequent start() did not supersede this stop().
+    if (!this.running && this.generation === stopGen) {
+      await this.releaseOwnership();
+    }
   }
 
   private clearTimers(): void {
@@ -102,6 +109,10 @@ export class SharedAutoSwitchScheduler {
   }
 
   private async tryBecomeOwnerAndRun(gen: number, runNow: boolean): Promise<void> {
+    while (this.acquireInFlight) {
+      await this.acquireInFlight.catch(() => {});
+      if (!this.running || gen !== this.generation) return;
+    }
     if (!this.running || gen !== this.generation) return;
 
     if (!this.ownerHandle) {
@@ -110,27 +121,39 @@ export class SharedAutoSwitchScheduler {
         return;
       }
 
-      try {
-        await ensurePrivateDir(path.dirname(this.lockPath));
-        const res = await this.backend.acquireNonBlocking(this.lockPath);
-        if (gen !== this.generation || !this.running) {
-          if (res !== 'busy') {
-            await res.release().catch(() => {});
+      let acquired = false;
+      const attempt = (async () => {
+        try {
+          await ensurePrivateDir(path.dirname(this.lockPath));
+          const res = await this.backend.acquireNonBlocking(this.lockPath);
+          if (gen !== this.generation || !this.running) {
+            if (res !== 'busy') {
+              await res.release().catch(() => {});
+            }
+            return;
           }
-          return;
-        }
-        if (res === 'busy') {
+          if (res === 'busy') {
+            this.scheduleStandbyRetry(gen);
+            return;
+          }
+          this.ownerHandle = res;
+          inProcessSchedulerOwners.add(this.ownerKey);
+          this.opts.onOwnershipChange?.(true);
+          acquired = true;
+        } catch (err) {
+          this.opts.onError?.(err);
           this.scheduleStandbyRetry(gen);
-          return;
         }
-        this.ownerHandle = res;
-        inProcessSchedulerOwners.add(this.ownerKey);
-        this.opts.onOwnershipChange?.(true);
-      } catch (err) {
-        this.opts.onError?.(err);
-        this.scheduleStandbyRetry(gen);
-        return;
+      })();
+      this.acquireInFlight = attempt;
+      try {
+        await attempt;
+      } finally {
+        if (this.acquireInFlight === attempt) {
+          this.acquireInFlight = null;
+        }
       }
+      if (!acquired || !this.running || gen !== this.generation) return;
     }
 
     if (runNow) {
