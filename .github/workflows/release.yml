@@ -22,8 +22,12 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm pack
+      - name: Generate SHA-256 checksums
+        run: sha256sum accsw-*.tgz > SHA256SUMS.txt
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
         with:
-          files: accsw-*.tgz
+          files: |
+            accsw-*.tgz
+            SHA256SUMS.txt
           generate_release_notes: true

@@ -59,6 +59,18 @@ export async function atomicWriteFile(
   throw lastErr;
 }
 
+const BACKUP_KIND_PATTERN = /^[a-zA-Z0-9._-]+$/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function validateBackupKind(kind: string): void {
+  if (!BACKUP_KIND_PATTERN.test(kind)) {
+    throw new Error(`Invalid backup kind: "${kind}"`);
+  }
+}
+
 export class RollingBackupStore {
   constructor(
     public readonly backupsDir: string,
@@ -66,46 +78,75 @@ export class RollingBackupStore {
   ) {}
 
   async snapshot(kind: string, content: string | Uint8Array): Promise<string | null> {
+    validateBackupKind(kind);
     const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content);
     if (bytes.length === 0) return null;
 
     await ensurePrivateDir(this.backupsDir);
-    const existing = await this.listKind(kind);
-    if (existing.length > 0) {
-      const newestPath = path.join(this.backupsDir, existing[0]!);
-      const newestBytes = await fsp.readFile(newestPath).catch(() => null);
-      if (newestBytes && newestBytes.equals(bytes)) {
-        return null;
+    return await withFileLock(path.join(this.backupsDir, `.lock-${kind}`), async () => {
+      const existing = await this.listKind(kind);
+      if (existing.length > 0) {
+        const newestPath = path.join(this.backupsDir, existing[0]!);
+        const newestBytes = await fsp.readFile(newestPath).catch(() => null);
+        if (newestBytes && newestBytes.equals(bytes)) {
+          return null;
+        }
       }
-    }
 
-    const now = new Date();
-    const stamp = formatBackupTimestamp(now);
-    let candidate = `${kind}-${stamp}.bak`;
-    let counter = 1;
-    while (fs.existsSync(path.join(this.backupsDir, candidate))) {
-      candidate = `${kind}-${stamp}.${counter}.bak`;
-      counter += 1;
-    }
+      const now = new Date();
+      const stamp = formatBackupTimestamp(now);
+      const stampPattern = new RegExp(`^${escapeRegExp(kind)}-${stamp}(?:\\.(\\d+))?\\.bak$`);
+      let maxSeqForStamp = -1;
+      for (const name of existing) {
+        const m = stampPattern.exec(name);
+        if (!m) continue;
+        const seq = m[1] ? Number.parseInt(m[1], 10) : 0;
+        if (seq > maxSeqForStamp) maxSeqForStamp = seq;
+      }
 
-    const target = path.join(this.backupsDir, candidate);
-    await atomicWriteFile(target, bytes, 0o600);
-    await this.prune(kind);
-    return target;
+      let nextSeq = maxSeqForStamp + 1;
+      let candidate = nextSeq === 0 ? `${kind}-${stamp}.bak` : `${kind}-${stamp}.${nextSeq}.bak`;
+      while (fs.existsSync(path.join(this.backupsDir, candidate))) {
+        nextSeq += 1;
+        candidate = `${kind}-${stamp}.${nextSeq}.bak`;
+      }
+
+      const target = path.join(this.backupsDir, candidate);
+      await atomicWriteFile(target, bytes, 0o600);
+      const writtenStat = await fsp.stat(target);
+      if (writtenStat.size !== bytes.length) {
+        throw new Error(`Backup verification failed for ${candidate}: unexpected byte length`);
+      }
+      await this.prune(kind);
+      return target;
+    });
   }
 
   async listKind(kind: string): Promise<string[]> {
+    validateBackupKind(kind);
     let entries: string[];
     try {
       entries = await fsp.readdir(this.backupsDir);
     } catch {
       return [];
     }
-    const prefix = `${kind}-`;
-    return entries
-      .filter((name) => name.startsWith(prefix) && name.endsWith('.bak'))
-      .sort()
-      .reverse();
+    const pattern = new RegExp(`^${escapeRegExp(kind)}-(\\d{8}-\\d{6})(?:\\.(\\d+))?\\.bak$`);
+    const parsed: Array<{ name: string; ts: string; seq: number }> = [];
+    for (const name of entries) {
+      const match = pattern.exec(name);
+      if (!match) continue;
+      parsed.push({
+        name,
+        ts: match[1]!,
+        seq: match[2] ? Number.parseInt(match[2], 10) : 0,
+      });
+    }
+    parsed.sort((a, b) => {
+      const tsCmp = b.ts.localeCompare(a.ts);
+      if (tsCmp !== 0) return tsCmp;
+      return b.seq - a.seq;
+    });
+    return parsed.map((entry) => entry.name);
   }
 
   async prune(kind: string): Promise<string[]> {
@@ -123,8 +164,8 @@ export class RollingBackupStore {
 function formatBackupTimestamp(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return (
-    `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-` +
-    `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+    `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-` +
+    `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`
   );
 }
 

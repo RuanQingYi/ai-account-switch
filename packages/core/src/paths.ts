@@ -54,3 +54,7 @@ export function getDesktopSnapshotsDir(home = getAccswHome()): string {
 export function getIdentityDir(home = getAccswHome()): string {
   return path.join(home, 'identities');
 }
+
+export function getLocksDir(home = getAccswHome()): string {
+  return path.join(home, 'locks');
+}

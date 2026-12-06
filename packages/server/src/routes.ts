@@ -393,6 +393,7 @@ export function createApiRouter(
           claudeHeaderProbe: z.boolean().optional(),
           claudeFableProbe: z.boolean().optional(),
           claudeShareHistory: z.boolean().optional(),
+          agyShareHistory: z.boolean().optional(),
           autoswitch: z
             .object({
               threshold: z.number().min(50).max(99.9).optional(),
@@ -423,6 +424,9 @@ export function createApiRouter(
         }
         if (body.claudeShareHistory !== undefined) {
           reg.settings.claudeShareHistory = body.claudeShareHistory;
+        }
+        if (body.agyShareHistory !== undefined) {
+          reg.settings.agyShareHistory = body.agyShareHistory;
         }
         if (body.autoswitch) {
           const a = reg.settings.autoswitch;

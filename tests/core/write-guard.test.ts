@@ -28,4 +28,29 @@ describe('RealStoreWriteGuard', () => {
     await fsp.writeFile(file, 'ok', 'utf8');
     expect(fs.readFileSync(file, 'utf8')).toBe('ok');
   });
+
+  it('blocks writes escaping sandbox through a symlink or junction pointing at a protected real directory', async () => {
+    const accswHome = process.env.ACCSW_HOME!;
+    const realHome = os.homedir();
+    const candidateProtected = [
+      path.join(realHome, '.gemini'),
+      path.join(realHome, '.claude'),
+      path.join(realHome, '.codex'),
+    ].find((p) => fs.existsSync(p));
+    if (!candidateProtected) return;
+
+    const escapeLink = path.join(accswHome, 'symlink-escape-guard-test');
+    await fsp.mkdir(accswHome, { recursive: true });
+    if (fs.existsSync(escapeLink)) {
+      await fsp.unlink(escapeLink).catch(() => {});
+    }
+    await fsp.symlink(candidateProtected, escapeLink, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const targetThroughLink = path.join(escapeLink, 'should-never-be-written.tmp');
+      expect(() => fs.writeFileSync(targetThroughLink, 'nope')).toThrow(RealStoreWriteBlockedError);
+      await expect(fsp.writeFile(targetThroughLink, 'nope')).rejects.toThrow(RealStoreWriteBlockedError);
+    } finally {
+      await fsp.unlink(escapeLink).catch(() => {});
+    }
+  });
 });

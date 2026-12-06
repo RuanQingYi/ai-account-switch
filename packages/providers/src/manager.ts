@@ -5,6 +5,7 @@ import {
   ALL_PROVIDERS,
   AccswError,
   type AccountRecord,
+  AccountRecordSchema,
   type AutoSwitchEvent,
   AutoSwitchStateStore,
   EncryptedVault,
@@ -25,10 +26,18 @@ import {
   createOsSecurityBackend,
   evaluateAutoSwitch,
   getAccswHome,
+  getLocksDir,
   selectManualSwitchTarget,
   withFileLock,
 } from '@accsw/core';
-import { AntigravityAdapter, findMatchingAntigravityAccount } from './antigravity/index.js';
+import { z } from 'zod';
+import {
+  AntigravityAdapter,
+  findMatchingAntigravityAccount,
+  verifyAntigravityCredentialMatchesAccount,
+} from './antigravity/index.js';
+import { parseAgyCredential } from './antigravity/storage.js';
+import { extractClaudeOAuthData, looksLikeClaudeApiKey } from './claude/credentials.js';
 import { ClaudeAdapter } from './claude/index.js';
 import {
   codexAccountIdFromRecordKey,
@@ -85,6 +94,76 @@ export interface SystemStateSnapshot {
   dirMappings: RegistryData['dirMappings'];
   settings: RegistrySettings;
   alerts: HealthAlert[];
+}
+
+export interface SwitchTxJournal {
+  txId: string;
+  provider: ProviderId;
+  fromAccountId?: string;
+  toAccountId: string;
+  phase: 'prepared' | 'live_written' | 'needs_recovery';
+  startedAt: string;
+  error?: string;
+}
+
+export function getSwitchTxJournalPath(home: string, provider: ProviderId): string {
+  return path.join(getLocksDir(home), `tx-${provider}.json`);
+}
+
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+
+const ImportBundleSchema = z.object({
+  version: z.literal(1).optional(),
+  entries: z.array(
+    z.object({
+      account: AccountRecordSchema,
+      secret: z.string().min(1),
+    }),
+  ),
+});
+
+function validateProviderSecretForImport(account: AccountRecord, secret: string): void {
+  if (account.provider === 'codex') {
+    parseCodexAuthJson(secret);
+    return;
+  }
+  if (account.provider === 'antigravity') {
+    const parsed = parseAgyCredential(secret);
+    const match = verifyAntigravityCredentialMatchesAccount(parsed, account);
+    if (!match.ok) {
+      throw new AccswError(
+        'state_conflict',
+        `Imported Antigravity secret for ${account.email} does not match account identity (${match.reason})`,
+      );
+    }
+    return;
+  }
+  if (account.provider === 'claude') {
+    let doc: Record<string, unknown>;
+    try {
+      doc = JSON.parse(secret) as Record<string, unknown>;
+    } catch (err) {
+      throw new AccswError(
+        'usage',
+        `Imported Claude secret for ${account.email} is not valid JSON`,
+        { cause: err },
+      );
+    }
+    if (!doc || typeof doc !== 'object') {
+      throw new AccswError('usage', `Imported Claude secret for ${account.email} must be a JSON object`);
+    }
+    const credsRaw = typeof doc.credentialsRaw === 'string' ? doc.credentialsRaw.trim() : '';
+    const apiKey = typeof doc.primaryApiKey === 'string' ? doc.primaryApiKey.trim() : '';
+    const validCreds =
+      Boolean(credsRaw) &&
+      (looksLikeClaudeApiKey(credsRaw) || extractClaudeOAuthData(credsRaw) !== null);
+    if (!validCreds && !apiKey) {
+      throw new AccswError(
+        'usage',
+        `Imported Claude secret for ${account.email} is missing valid credentialsRaw or primaryApiKey`,
+      );
+    }
+  }
 }
 
 export class AccountSwitchManager {
@@ -870,38 +949,84 @@ export class AccountSwitchManager {
         await this.vault.saveSecret(provider, target.id, newSerialized);
       };
 
-      const fromAccountEmail = activeId
-        ? reg.accounts.find((a) => a.provider === provider && a.id === activeId)?.email
+      const fromAccount = activeId
+        ? reg.accounts.find((a) => a.provider === provider && a.id === activeId)
         : undefined;
-      const result =
-        provider === 'antigravity'
-          ? await this.antigravity.switchToAccount(target, payload, {
-              ...opts,
-              fromAccountId: activeId,
-              fromAccountEmail,
-              allKnownAccountIds: knownIds,
-              saveOutgoing: repairedDriftReason ? undefined : saveOutgoing,
-            })
-          : await adapter.switchToAccount(target, payload, {
-              ...opts,
-              fromAccountId: activeId,
-              fromAccountEmail,
-              saveOutgoing,
-              saveRotatedTarget,
-            });
+      const fromAccountEmail = fromAccount?.email;
 
-      if (repairedDriftReason) {
-        result.reason = repairedDriftReason;
-        result.warnings.unshift(
-          `Live Antigravity credential had drifted (${repairedDriftReason}); re-synced ${accountDisplayLabel(target)} from vault.`,
-        );
-      } else {
-        await this.registry.mutate((draft) => {
-          this.registry.setActiveAccount(draft, provider, target.id);
-        });
-        await this.autoState.recordSwitch(provider, activeId, target.id);
+      const txPath = getSwitchTxJournalPath(this.home, provider);
+      const txJournal: SwitchTxJournal = {
+        txId: crypto.randomUUID(),
+        provider,
+        fromAccountId: activeId,
+        toAccountId: target.id,
+        phase: 'prepared',
+        startedAt: new Date().toISOString(),
+      };
+      await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600);
+
+      let result: SwitchResult;
+      try {
+        result =
+          provider === 'antigravity'
+            ? await this.antigravity.switchToAccount(target, payload, {
+                ...opts,
+                fromAccountId: activeId,
+                fromAccountEmail,
+                fromAccount,
+                allKnownAccountIds: knownIds,
+                saveOutgoing: repairedDriftReason ? undefined : saveOutgoing,
+              })
+            : await adapter.switchToAccount(target, payload, {
+                ...opts,
+                fromAccountId: activeId,
+                fromAccountEmail,
+                saveOutgoing,
+                saveRotatedTarget,
+              });
+      } catch (err) {
+        if (err instanceof AccswError && err.code === 'credential_write_failed') {
+          txJournal.phase = 'needs_recovery';
+          txJournal.error = err.message;
+          await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600).catch(
+            () => {},
+          );
+        } else {
+          await fsp.unlink(txPath).catch(() => {});
+        }
+        throw err;
       }
 
+      if (!result.switched) {
+        await fsp.unlink(txPath).catch(() => {});
+        return result;
+      }
+
+      txJournal.phase = 'live_written';
+      await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600);
+
+      try {
+        if (repairedDriftReason) {
+          result.reason = repairedDriftReason;
+          result.warnings.unshift(
+            `Live Antigravity credential had drifted (${repairedDriftReason}); re-synced ${accountDisplayLabel(target)} from vault.`,
+          );
+        } else {
+          await this.registry.mutate((draft) => {
+            this.registry.setActiveAccount(draft, provider, target.id);
+          });
+          await this.autoState.recordSwitch(provider, activeId, target.id);
+        }
+      } catch (err) {
+        txJournal.phase = 'needs_recovery';
+        txJournal.error = err instanceof Error ? err.message : String(err);
+        await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600).catch(
+          () => {},
+        );
+        throw err;
+      }
+
+      await fsp.unlink(txPath).catch(() => {});
       return result;
     });
   }
@@ -951,72 +1076,78 @@ export class AccountSwitchManager {
     provider?: ProviderId;
     dryRun?: boolean;
   }): Promise<AutoSwitchEvent[]> {
-    const reg = await this.registry.load();
-    const targetProviders = opts?.provider ? [opts.provider] : ALL_PROVIDERS;
-    const autoState = await this.autoState.load();
-    const events: AutoSwitchEvent[] = [];
+    return await withFileLock(
+      path.join(getLocksDir(this.home), 'autoswitch-tick.lock'),
+      async () => {
+        const reg = await this.registry.load();
+        const targetProviders = opts?.provider ? [opts.provider] : ALL_PROVIDERS;
+        const autoState = await this.autoState.load();
+        const events: AutoSwitchEvent[] = [];
 
-    for (const pid of targetProviders) {
-      const ordered = this.registry.listAccounts(reg, pid);
-      if (ordered.length < 2) continue;
+        for (const pid of targetProviders) {
+          const ordered = this.registry.listAccounts(reg, pid);
+          if (ordered.length < 2) continue;
 
-      await this.refreshProviderUsage(pid, reg, { offline: reg.settings.offlineMode });
-      const latestReg = await this.registry.load();
-      const activeId = latestReg.providers[pid].activeAccountId;
+          await this.refreshProviderUsage(pid, reg, { offline: reg.settings.offlineMode });
+          const latestReg = await this.registry.load();
+          const activeId = latestReg.providers[pid].activeAccountId;
 
-      const candidates = await Promise.all(
-        this.registry.listAccounts(latestReg, pid).map(async (account) => ({
-          account,
-          usage: await this.usageStore.getCached(pid, account.id),
-        })),
-      );
+          const candidates = await Promise.all(
+            this.registry.listAccounts(latestReg, pid).map(async (account) => ({
+              account,
+              usage: await this.usageStore.getCached(pid, account.id),
+            })),
+          );
 
-      const decision = evaluateAutoSwitch(
-        pid,
-        candidates,
-        activeId,
-        latestReg.settings.autoswitch,
-        autoState.providers[pid],
-      );
+          const decision = evaluateAutoSwitch(
+            pid,
+            candidates,
+            activeId,
+            latestReg.settings.autoswitch,
+            autoState.providers[pid],
+          );
 
-      if (decision.action === 'switch' && decision.target) {
-        if (!opts?.dryRun) {
-          await this.switchAccount(pid, decision.target.id, { restartDaemon: true });
+          if (decision.action === 'switch' && decision.target) {
+            if (!opts?.dryRun) {
+              await this.switchAccount(pid, decision.target.id, { restartDaemon: true });
+            }
+            events.push({
+              schemaVersion: 1,
+              provider: pid,
+              event: 'switch',
+              ts: new Date().toISOString(),
+              fromAccountId: activeId,
+              toAccountId: decision.target.id,
+              reason: decision.reason,
+              details: {
+                dryRun: Boolean(opts?.dryRun),
+                measuredWindow: decision.measuredWindow,
+                toLabel: accountDisplayLabel(decision.target),
+              },
+            });
+          } else if (decision.action === 'all-exhausted') {
+            events.push({
+              schemaVersion: 1,
+              provider: pid,
+              event: 'all-exhausted',
+              ts: new Date().toISOString(),
+              reason: decision.reason,
+            });
+          } else {
+            events.push({
+              schemaVersion: 1,
+              provider: pid,
+              event: 'no-switch',
+              ts: new Date().toISOString(),
+              reason: decision.reason,
+            });
+          }
         }
-        events.push({
-          schemaVersion: 1,
-          provider: pid,
-          event: 'switch',
-          ts: new Date().toISOString(),
-          fromAccountId: activeId,
-          toAccountId: decision.target.id,
-          reason: decision.reason,
-          details: {
-            dryRun: Boolean(opts?.dryRun),
-            measuredWindow: decision.measuredWindow,
-            toLabel: accountDisplayLabel(decision.target),
-          },
-        });
-      } else if (decision.action === 'all-exhausted') {
-        events.push({
-          schemaVersion: 1,
-          provider: pid,
-          event: 'all-exhausted',
-          ts: new Date().toISOString(),
-          reason: decision.reason,
-        });
-      } else {
-        events.push({
-          schemaVersion: 1,
-          provider: pid,
-          event: 'no-switch',
-          ts: new Date().toISOString(),
-          reason: decision.reason,
-        });
-      }
-    }
 
-    return events;
+        return events;
+      },
+      { timeoutMs: 5_000 },
+    );
   }
 
   public async applyPreset(name: string, opts?: SwitchOptions): Promise<SwitchResult[]> {
@@ -1025,12 +1156,69 @@ export class AccountSwitchManager {
     if (!preset) {
       throw new AccswError('account_not_found', `Preset "${name}" not found`);
     }
-    const results: SwitchResult[] = [];
+
+    // Preflight: validate every provider target & stored secret BEFORE switching any provider
+    const plan: Array<{ provider: ProviderId; query: string; previousAccountId?: string }> = [];
     for (const pid of ALL_PROVIDERS) {
       const query = preset.targets[pid];
       if (!query) continue;
-      results.push(await this.switchAccount(pid, query, opts));
+      const targetAcc = this.registry.resolveAccount(reg, pid, query);
+      const secret = await this.vault.loadSecret(pid, targetAcc.id);
+      if (!secret) {
+        throw new AccswError(
+          'credential_not_found',
+          `Preset "${preset.name}" preflight failed: missing stored secret for ${pid} account ${accountDisplayLabel(targetAcc)}`,
+        );
+      }
+      plan.push({
+        provider: pid,
+        query: targetAcc.id,
+        previousAccountId: reg.providers[pid].activeAccountId,
+      });
     }
+
+    const results: SwitchResult[] = [];
+    const switchedSteps: Array<{ provider: ProviderId; previousAccountId?: string }> = [];
+
+    for (const step of plan) {
+      try {
+        const res = await this.switchAccount(step.provider, step.query, opts);
+        results.push(res);
+        if (res.switched) {
+          switchedSteps.push({
+            provider: step.provider,
+            previousAccountId: step.previousAccountId,
+          });
+        }
+      } catch (err) {
+        const rollbackNotes: string[] = [];
+        for (const prev of [...switchedSteps].reverse()) {
+          if (!prev.previousAccountId) {
+            rollbackNotes.push(`${prev.provider}: no prior active account to restore`);
+            continue;
+          }
+          try {
+            await this.switchAccount(prev.provider, prev.previousAccountId, {
+              ...opts,
+              force: true,
+            });
+            rollbackNotes.push(`${prev.provider}: rolled back`);
+          } catch (rbErr) {
+            rollbackNotes.push(
+              `${prev.provider}: rollback failed (${rbErr instanceof Error ? rbErr.message : String(rbErr)})`,
+            );
+          }
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        const rbSuffix = rollbackNotes.length > 0 ? ` [rollback: ${rollbackNotes.join('; ')}]` : '';
+        throw new AccswError(
+          err instanceof AccswError ? err.code : 'state_conflict',
+          `Preset "${preset.name}" failed on ${step.provider}: ${detail}${rbSuffix}`,
+          { cause: err },
+        );
+      }
+    }
+
     return results;
   }
 
@@ -1108,61 +1296,151 @@ export class AccountSwitchManager {
     cpa?: boolean;
     force?: boolean;
   }): Promise<{ imported: number; skipped: number }> {
+    if (Buffer.byteLength(opts.rawContent, 'utf8') > MAX_IMPORT_BYTES) {
+      throw new AccswError(
+        'usage',
+        `Import bundle exceeds maximum allowed size (${MAX_IMPORT_BYTES / (1024 * 1024)} MB)`,
+      );
+    }
+
     let text = opts.rawContent.trim();
     if (text.startsWith('accsw-export:v1:')) {
       if (!opts.passphrase) {
         throw new AccswError('vault_error', 'Passphrase required to decrypt .accsw-vault.enc bundle');
       }
-      text = EncryptedVault.decryptPassphraseBundle(text, opts.passphrase).toString('utf8');
+      const decrypted = EncryptedVault.decryptPassphraseBundle(text, opts.passphrase);
+      if (decrypted.byteLength > MAX_IMPORT_BYTES) {
+        throw new AccswError(
+          'usage',
+          `Decrypted import bundle exceeds maximum allowed size (${MAX_IMPORT_BYTES / (1024 * 1024)} MB)`,
+        );
+      }
+      text = decrypted.toString('utf8');
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(text);
+    } catch (err) {
+      throw new AccswError('usage', 'Invalid JSON in import bundle', { cause: err });
     }
 
     let imported = 0;
     let skipped = 0;
 
     if (opts.cpa || opts.providerHint === 'codex') {
-      const parsed = JSON.parse(text) as unknown;
-      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const list = Array.isArray(parsedJson) ? parsedJson : [parsedJson];
+      // Preflight: parse & validate every Codex entry before mutating registry or vault
+      const prepared: Array<{ account: AccountRecord; payloadSerialized: string }> = [];
+      const seenIds = new Set<string>();
+      for (const item of list) {
+        const itemStr = JSON.stringify(item);
+        const built = opts.cpa
+          ? await this.codex.buildAccountFromCpa(itemStr, { slot: 1 })
+          : await this.codex.buildAccountFromAuthRaw(itemStr, { slot: 1 });
+        if (seenIds.has(built.account.id)) {
+          throw new AccswError(
+            'state_conflict',
+            `Duplicate Codex account ID "${built.account.id}" in import bundle`,
+          );
+        }
+        seenIds.add(built.account.id);
+        prepared.push(built);
+      }
+
       await this.registry.mutate(async (reg) => {
-        for (const item of list) {
-          const itemStr = JSON.stringify(item);
-          const built = opts.cpa
-            ? await this.codex.buildAccountFromCpa(itemStr, { slot: this.registry.nextSlot(reg, 'codex') })
-            : await this.codex.buildAccountFromAuthRaw(itemStr, { slot: this.registry.nextSlot(reg, 'codex') });
-          const exists = reg.accounts.some((a) => a.provider === 'codex' && a.id === built.account.id);
-          if (exists && !opts.force) {
-            skipped += 1;
-            continue;
+        const written: Array<{ provider: ProviderId; id: string; prior: string | null }> = [];
+        try {
+          for (const built of prepared) {
+            const exists = reg.accounts.some(
+              (a) => a.provider === 'codex' && a.id === built.account.id,
+            );
+            if (exists && !opts.force) {
+              skipped += 1;
+              continue;
+            }
+            const slot = exists
+              ? (reg.accounts.find((a) => a.provider === 'codex' && a.id === built.account.id)
+                  ?.slot ?? this.registry.nextSlot(reg, 'codex'))
+              : this.registry.nextSlot(reg, 'codex');
+            const prior = await this.vault.loadSecret('codex', built.account.id).catch(() => null);
+            await this.vault.saveSecret('codex', built.account.id, built.payloadSerialized);
+            written.push({ provider: 'codex', id: built.account.id, prior });
+            this.registry.upsertAccount(reg, { ...built.account, slot });
+            imported += 1;
           }
-          this.registry.upsertAccount(reg, built.account);
-          await this.vault.saveSecret('codex', built.account.id, built.payloadSerialized);
-          imported += 1;
+        } catch (err) {
+          for (const w of [...written].reverse()) {
+            if (w.prior !== null) {
+              await this.vault.saveSecret(w.provider, w.id, w.prior).catch(() => {});
+            } else {
+              await this.vault.deleteSecret(w.provider, w.id).catch(() => {});
+            }
+          }
+          throw err;
         }
       });
       return { imported, skipped };
     }
 
-    const bundle = JSON.parse(text) as {
-      entries?: Array<{ account: AccountRecord; secret: string }>;
-    };
-    if (!Array.isArray(bundle.entries)) {
-      throw new AccswError('usage', 'Invalid accsw import bundle format');
+    const parsedBundle = ImportBundleSchema.safeParse(parsedJson);
+    if (!parsedBundle.success) {
+      const firstIssue = parsedBundle.error.issues[0];
+      throw new AccswError(
+        'usage',
+        `Invalid accsw import bundle format: ${firstIssue ? `${firstIssue.path.join('.')} ${firstIssue.message}` : 'schema mismatch'}`,
+      );
+    }
+
+    // Preflight: validate duplicates & provider secrets for ALL entries before mutating anything
+    const seenKeys = new Set<string>();
+    for (const entry of parsedBundle.data.entries) {
+      const key = `${entry.account.provider}:${entry.account.id}`;
+      if (seenKeys.has(key)) {
+        throw new AccswError(
+          'state_conflict',
+          `Duplicate account entry "${key}" in import bundle`,
+        );
+      }
+      seenKeys.add(key);
+      validateProviderSecretForImport(entry.account, entry.secret);
     }
 
     await this.registry.mutate(async (reg) => {
-      for (const entry of bundle.entries!) {
-        const exists = reg.accounts.some(
-          (a) => a.provider === entry.account.provider && a.id === entry.account.id,
-        );
-        if (exists && !opts.force) {
-          skipped += 1;
-          continue;
+      const written: Array<{ provider: ProviderId; id: string; prior: string | null }> = [];
+      try {
+        for (const entry of parsedBundle.data.entries) {
+          const exists = reg.accounts.some(
+            (a) => a.provider === entry.account.provider && a.id === entry.account.id,
+          );
+          if (exists && !opts.force) {
+            skipped += 1;
+            continue;
+          }
+          const slot = exists
+            ? entry.account.slot
+            : this.registry.nextSlot(reg, entry.account.provider);
+          const prior = await this.vault
+            .loadSecret(entry.account.provider, entry.account.id)
+            .catch(() => null);
+          await this.vault.saveSecret(entry.account.provider, entry.account.id, entry.secret);
+          written.push({
+            provider: entry.account.provider,
+            id: entry.account.id,
+            prior,
+          });
+          this.registry.upsertAccount(reg, { ...entry.account, slot });
+          imported += 1;
         }
-        const slot = exists
-          ? entry.account.slot
-          : this.registry.nextSlot(reg, entry.account.provider);
-        this.registry.upsertAccount(reg, { ...entry.account, slot });
-        await this.vault.saveSecret(entry.account.provider, entry.account.id, entry.secret);
-        imported += 1;
+      } catch (err) {
+        for (const w of [...written].reverse()) {
+          if (w.prior !== null) {
+            await this.vault.saveSecret(w.provider, w.id, w.prior).catch(() => {});
+          } else {
+            await this.vault.deleteSecret(w.provider, w.id).catch(() => {});
+          }
+        }
+        throw err;
       }
     });
 
