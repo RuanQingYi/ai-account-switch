@@ -1,5 +1,10 @@
 import { MemoryOsSecurityBackend } from './memory.js';
-import { PosixOsSecurityBackend } from './posix.js';
+import {
+  type CredentialReadStatus,
+  PosixOsSecurityBackend,
+  type PosixOsSecurityBackendOptions,
+  buildSecurityInteractiveAddCommand,
+} from './posix.js';
 import { WindowsKoffiBackend } from './windows-koffi.js';
 
 export interface SystemProxyConfig {
@@ -27,4 +32,11 @@ export function createOsSecurityBackend(): OsSecurityBackend {
   return new PosixOsSecurityBackend();
 }
 
-export { MemoryOsSecurityBackend, PosixOsSecurityBackend, WindowsKoffiBackend };
+export {
+  MemoryOsSecurityBackend,
+  PosixOsSecurityBackend,
+  type PosixOsSecurityBackendOptions,
+  type CredentialReadStatus,
+  buildSecurityInteractiveAddCommand,
+  WindowsKoffiBackend,
+};

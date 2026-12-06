@@ -16,7 +16,7 @@ export const MAX_TX_JOURNAL_BYTES = 64 * 1024;
 export const TX_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export const IMPORT_BEFORE_IMAGE_FILE_PATTERN = /^before-import-([A-Za-z0-9._-]{1,128})\.enc$/;
 
-export type TxJournalScope = ProviderId | 'import' | 'preset';
+export type TxJournalScope = ProviderId | 'import' | 'preset' | 'session';
 
 export type SwitchTxPhase = 'prepared' | 'applying' | 'committing' | 'needs_recovery';
 export type ImportTxPhase =
@@ -27,6 +27,7 @@ export type ImportTxPhase =
   | 'rolling_back'
   | 'needs_recovery';
 export type PresetTxPhase = 'applying' | 'rolling_back' | 'needs_recovery';
+export type SessionSyncTxPhase = 'syncing_vault' | 'updating_manifest' | 'needs_recovery';
 export type PresetStepStatus =
   | 'pending'
   | 'applied_verified'
@@ -87,7 +88,26 @@ export interface PresetTxJournal {
   error?: string;
 }
 
-export type SwitchTxJournal = SwitchProviderTxJournal | ImportTxJournal | PresetTxJournal;
+export interface SessionSyncTxJournal {
+  schemaVersion: 1;
+  txId: string;
+  kind: 'session_sync';
+  provider: 'session';
+  targetProvider: ProviderId;
+  accountId: string;
+  sessionDir: string;
+  targetFingerprint: string;
+  expectedRecordKey?: string;
+  phase: SessionSyncTxPhase;
+  startedAt: string;
+  error?: string;
+}
+
+export type SwitchTxJournal =
+  | SwitchProviderTxJournal
+  | ImportTxJournal
+  | PresetTxJournal
+  | SessionSyncTxJournal;
 
 export type JournalReadResult =
   | { status: 'absent'; path: string }
@@ -186,6 +206,23 @@ const PresetTxV1Schema = z
   })
   .strict();
 
+const SessionSyncTxV1Schema = z
+  .object({
+    schemaVersion: z.literal(1),
+    txId: TxIdSchema,
+    kind: z.literal('session_sync'),
+    provider: z.literal('session'),
+    targetProvider: ProviderIdSchema,
+    accountId: z.string().min(1).max(256),
+    sessionDir: z.string().min(1).max(1024),
+    targetFingerprint: z.string().min(8).max(128),
+    expectedRecordKey: z.string().min(1).max(256).optional(),
+    phase: z.enum(['syncing_vault', 'updating_manifest', 'needs_recovery']),
+    startedAt: IsoTimestampSchema,
+    error: OptionalErrorSchema,
+  })
+  .strict();
+
 const SwitchProviderTxLegacyV0Schema = z
   .object({
     schemaVersion: z.literal(0).optional(),
@@ -230,7 +267,12 @@ function assertContainedInLocksDir(home: string, candidatePath: string): string 
 }
 
 export function getSwitchTxJournalPath(home: string, scope: TxJournalScope): string {
-  if (scope !== 'import' && scope !== 'preset' && !ALL_PROVIDERS.includes(scope)) {
+  if (
+    scope !== 'import' &&
+    scope !== 'preset' &&
+    scope !== 'session' &&
+    !ALL_PROVIDERS.includes(scope)
+  ) {
     throw new AccswError('usage', `Invalid transaction journal scope: "${String(scope)}"`);
   }
   return assertContainedInLocksDir(home, path.join(getLocksDir(home), `tx-${scope}.json`));
@@ -255,12 +297,7 @@ export function getImportBeforeImagePath(home: string, txId: string): string {
 }
 
 export async function writeTxJournal(home: string, journal: SwitchTxJournal): Promise<string> {
-  const scope: TxJournalScope =
-    journal.kind === 'import'
-      ? 'import'
-      : journal.kind === 'preset'
-        ? 'preset'
-        : journal.provider;
+  const scope: TxJournalScope = getJournalScope(journal);
   const txPath = getSwitchTxJournalPath(home, scope);
   await atomicWriteFile(txPath, `${JSON.stringify(journal, null, 2)}\n`, 0o600);
   return txPath;
@@ -341,7 +378,23 @@ export async function readValidatedTxJournal(
   }
 
   if (!hasSchemaVersion || record.schemaVersion === 0) {
-    if (scope === 'preset') {
+    if (scope === 'session') {
+    const res = SessionSyncTxV1Schema.safeParse(record);
+    if (!res.success) {
+      return {
+        status: 'corrupt',
+        path: txPath,
+        reason: summarizeZodIssues(res.error),
+      };
+    }
+    return {
+      status: 'valid',
+      path: txPath,
+      journal: res.data,
+    };
+  }
+
+  if (scope === 'preset') {
       return {
         status: 'corrupt',
         path: txPath,
@@ -404,6 +457,22 @@ export async function readValidatedTxJournal(
         startedAt: res.data.startedAt,
         ...(res.data.error ? { error: res.data.error } : {}),
       },
+    };
+  }
+
+  if (scope === 'session') {
+    const res = SessionSyncTxV1Schema.safeParse(record);
+    if (!res.success) {
+      return {
+        status: 'corrupt',
+        path: txPath,
+        reason: summarizeZodIssues(res.error),
+      };
+    }
+    return {
+      status: 'valid',
+      path: txPath,
+      journal: res.data,
     };
   }
 
@@ -475,6 +544,7 @@ export async function readValidatedTxJournal(
 export function getJournalScope(journal: SwitchTxJournal): TxJournalScope {
   if (journal.kind === 'import') return 'import';
   if (journal.kind === 'preset') return 'preset';
+  if (journal.kind === 'session_sync') return 'session';
   return journal.provider;
 }
 
@@ -485,7 +555,9 @@ function validateOutgoingJournal(journal: SwitchTxJournal): void {
       ? ImportTxV1Schema.safeParse(journal)
       : scope === 'preset'
         ? PresetTxV1Schema.safeParse(journal)
-        : SwitchProviderTxV1Schema.safeParse(journal);
+        : scope === 'session'
+          ? SessionSyncTxV1Schema.safeParse(journal)
+          : SwitchProviderTxV1Schema.safeParse(journal);
   if (!res.success) {
     throw new AccswError(
       'usage',
@@ -625,6 +697,21 @@ export async function readPendingTxJournal(
       phase: 'needs_recovery',
       startedAt: new Date(0).toISOString(),
       steps: [],
+      error: errDetail,
+    };
+  }
+  if (scope === 'session') {
+    return {
+      schemaVersion: 1,
+      txId: '__invalid__',
+      kind: 'session_sync',
+      provider: 'session',
+      targetProvider: 'codex',
+      accountId: '__invalid__',
+      sessionDir: '__invalid__',
+      targetFingerprint: '00000000',
+      phase: 'needs_recovery',
+      startedAt: new Date(0).toISOString(),
       error: errDetail,
     };
   }

@@ -7,6 +7,7 @@ import type {
   AutoSwitchSettings,
   AutoSwitchStrategy,
   ProviderId,
+  QuotaDecisionSummary,
   SwitchStrategy,
   UsageSnapshot,
 } from './types.js';
@@ -359,6 +360,148 @@ export function evaluateAutoSwitch(
         : activeLimits.weeklyUsed !== undefined
           ? `7d ${activeLimits.weeklyUsed}% >= ${activeLimits.weeklyThreshold}%`
           : undefined,
+  };
+}
+
+export function summarizeQuotaDecision(
+  account: AccountRecord,
+  usage: UsageSnapshot | null,
+  settings: AutoSwitchSettings,
+  nowMs = Date.now(),
+): QuotaDecisionSummary {
+  const stale = Boolean(usage?.stale || usage?.error);
+  const fetchedMs = usage?.fetchedAt ? Date.parse(usage.fetchedAt) : Number.NaN;
+  const ageMs = Number.isFinite(fetchedMs) ? nowMs - fetchedMs : Number.NaN;
+  const clockSkewed = !Number.isFinite(ageMs) || ageMs < -60_000;
+  const sampleAgeSeconds =
+    !clockSkewed && Number.isFinite(ageMs) ? Math.max(0, Math.round(ageMs / 1000)) : undefined;
+
+  if (!usage || clockSkewed) {
+    return {
+      schemaVersion: 1,
+      status: 'unknown',
+      reason: !usage ? 'no_usage_sample' : 'clock_skew_or_missing_timestamp',
+      stale: true,
+      source: usage?.source,
+      nextResetAt: usage?.rejected?.resetsAt ?? usage?.fiveHour?.resetsAt ?? usage?.weekly?.resetsAt,
+      nextResetEstimated: false,
+    };
+  }
+
+  const limits = getWindowLimits(account, usage, settings);
+  if (!limits.hasUsableUsage || usage.stale) {
+    return {
+      schemaVersion: 1,
+      status: 'unknown',
+      reason: usage.error ? `stale_cache (${usage.error})` : 'insufficient_usage_evidence',
+      stale: true,
+      source: usage.source,
+      sampleAgeSeconds,
+      nextResetAt:
+        usage.rejected?.resetsAt ??
+        usage.fiveHour?.resetsAt ??
+        usage.weekly?.resetsAt ??
+        usage.fiveHour?.projectedExhaustionAt ??
+        usage.weekly?.projectedExhaustionAt,
+      nextResetEstimated:
+        !usage.rejected?.resetsAt && !usage.fiveHour?.resetsAt && !usage.weekly?.resetsAt
+          ? Boolean(usage.fiveHour?.projectedExhaustionAt || usage.weekly?.projectedExhaustionAt)
+          : false,
+    };
+  }
+
+  type WindowCandidate = {
+    window: QuotaDecisionSummary['limitingWindow'];
+    scope?: string;
+    usedPct: number;
+    thresholdPct: number;
+    margin: number;
+    resetsAt?: string;
+  };
+  const candidates: WindowCandidate[] = [];
+  if (limits.fiveHourUsed !== undefined) {
+    candidates.push({
+      window: 'fiveHour',
+      scope: usage.fiveHour?.label ?? '5h',
+      usedPct: limits.fiveHourUsed,
+      thresholdPct: limits.fiveHourThreshold,
+      margin: limits.fiveHourThreshold - limits.fiveHourUsed,
+      resetsAt: usage.fiveHour?.resetsAt,
+    });
+  }
+  if (limits.weeklyUsed !== undefined) {
+    candidates.push({
+      window: 'weekly',
+      scope: usage.weekly?.label ?? '7d',
+      usedPct: limits.weeklyUsed,
+      thresholdPct: limits.weeklyThreshold,
+      margin: limits.weeklyThreshold - limits.weeklyUsed,
+      resetsAt: usage.weekly?.resetsAt,
+    });
+  }
+  if (limits.scopedUsed !== undefined) {
+    candidates.push({
+      window: 'scopedModel',
+      scope: settings.model ?? 'scoped-model',
+      usedPct: limits.scopedUsed,
+      thresholdPct: limits.weeklyThreshold,
+      margin: limits.weeklyThreshold - limits.scopedUsed,
+      resetsAt:
+        limits.scopedResetsAt !== undefined
+          ? new Date(limits.scopedResetsAt).toISOString()
+          : undefined,
+    });
+  }
+  candidates.sort((a, b) => a.margin - b.margin);
+  const tightest = candidates[0];
+
+  if (usage.rejected) {
+    return {
+      schemaVersion: 1,
+      status: 'wait',
+      reason: 'provider_rejected',
+      limitingWindow: 'rejected',
+      limitingScope: tightest?.scope ?? 'account',
+      usedPct: tightest?.usedPct,
+      thresholdPct: tightest?.thresholdPct,
+      nextResetAt: usage.rejected.resetsAt ?? tightest?.resetsAt,
+      nextResetEstimated: false,
+      sampleAgeSeconds,
+      source: usage.source,
+      stale,
+    };
+  }
+
+  if (limits.overLine || limits.atLimit) {
+    return {
+      schemaVersion: 1,
+      status: 'wait',
+      reason: limits.atLimit ? 'quota_exhausted' : 'above_threshold',
+      limitingWindow: tightest?.window,
+      limitingScope: tightest?.scope,
+      usedPct: tightest?.usedPct,
+      thresholdPct: tightest?.thresholdPct,
+      nextResetAt: tightest?.resetsAt ?? usage.fiveHour?.resetsAt ?? usage.weekly?.resetsAt,
+      nextResetEstimated: false,
+      sampleAgeSeconds,
+      source: usage.source,
+      stale,
+    };
+  }
+
+  return {
+    schemaVersion: 1,
+    status: 'ready',
+    reason: 'within_threshold',
+    limitingWindow: tightest?.window,
+    limitingScope: tightest?.scope,
+    usedPct: tightest?.usedPct,
+    thresholdPct: tightest?.thresholdPct,
+    nextResetAt: tightest?.resetsAt ?? usage.fiveHour?.resetsAt ?? usage.weekly?.resetsAt,
+    nextResetEstimated: false,
+    sampleAgeSeconds,
+    source: usage.source,
+    stale,
   };
 }
 

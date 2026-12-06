@@ -80,9 +80,25 @@ export interface UsageSnapshot {
   };
   fetchedAt: string;
   stale?: boolean;
+  ignored?: boolean;
   error?: string;
   retryAfterAt?: string;
   source: 'api' | 'local' | 'headers' | 'cache';
+}
+
+export interface QuotaDecisionSummary {
+  schemaVersion: 1;
+  status: 'ready' | 'wait' | 'unknown';
+  reason: string;
+  limitingWindow?: 'fiveHour' | 'weekly' | 'scopedModel' | 'rejected';
+  limitingScope?: string;
+  usedPct?: number;
+  thresholdPct?: number;
+  nextResetAt?: string;
+  nextResetEstimated?: boolean;
+  sampleAgeSeconds?: number;
+  source?: UsageSnapshot['source'];
+  stale: boolean;
 }
 
 export interface AccountRecord {

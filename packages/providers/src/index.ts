@@ -21,4 +21,5 @@ export * from './migrate/doctor.js';
 export * from './tx-journal.js';
 export * from './identity-resolver.js';
 export * from './coordinator.js';
+export * from './scheduler.js';
 export * from './manager.js';

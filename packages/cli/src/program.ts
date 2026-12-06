@@ -17,6 +17,7 @@ import {
 import {
   AccountSwitchManager,
   type MigrateSource,
+  SharedAutoSwitchScheduler,
   fetchAgyUsage,
   getCodexHome,
   launchCodexApp,
@@ -100,7 +101,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
   program
     .name('accsw')
     .description('AI Account Switch — unified manager for Claude Code, OpenAI Codex, and Antigravity')
-    .version('1.2.0-rc.2')
+    .version('1.2.0')
     .addHelpText(
       'beforeAll',
       () =>
@@ -608,8 +609,8 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
             return evs;
           };
 
-          const first = await runOnce();
           if (opts.once) {
+            const first = await runOnce();
             if (first.some((e) => e.event === 'all-exhausted')) process.exitCode = 3;
             else if (first.some((e) => e.event === 'switch')) process.exitCode = 0;
             else process.exitCode = 2;
@@ -618,12 +619,23 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
 
           const intervalMs = Math.max(15, Number(opts.interval) || 60) * 1000;
           await new Promise<void>((resolve) => {
-            const timer = setInterval(() => {
-              void runOnce();
-            }, intervalMs);
+            const scheduler = new SharedAutoSwitchScheduler({
+              home: manager.home,
+              runTick: () => manager.runAutoSwitchTick({ provider, dryRun: opts.dryRun }),
+              getIntervalMs: async () => intervalMs,
+              onEvents: (evs) => {
+                for (const ev of evs) {
+                  if (opts.json) {
+                    process.stdout.write(`${JSON.stringify(ev)}\n`);
+                  } else {
+                    process.stdout.write(`${renderAutoEvent(ev)}\n`);
+                  }
+                }
+              },
+            });
+            scheduler.start(true);
             const stop = () => {
-              clearInterval(timer);
-              resolve();
+              void scheduler.stop().finally(() => resolve());
             };
             process.on('SIGINT', stop);
             process.on('SIGTERM', stop);
@@ -636,6 +648,9 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
     .command('run <provider> [account] [args...]')
     .description('Launch provider CLI in an isolated per-account session directory')
     .option('--no-share-history', 'Do not link default Claude conversation history')
+    .option('--isolate, --strict-isolation', 'Force isolated session directory even when Claude account is active')
+    .option('--prefer-session', 'Adopt diverged isolated Codex session credentials into vault')
+    .option('--prefer-vault', 'Sync vault credentials over diverged idle Codex session credentials')
     .allowUnknownOption()
     .action(
       wrapAction(
@@ -644,37 +659,28 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           providerRaw: string,
           accountArg: string | undefined,
           args: string[],
-          opts: { shareHistory?: boolean },
+          opts: {
+            shareHistory?: boolean;
+            isolate?: boolean;
+            strictIsolation?: boolean;
+            preferSession?: boolean;
+            preferVault?: boolean;
+          },
         ) => {
           const provider = requireProvider(providerRaw);
-          const reg = await manager.registry.load();
-          let targetId = accountArg;
-          if (!targetId) {
-            const mapped = manager.registry.resolveDirMapping(reg, provider, process.cwd());
-            targetId = mapped?.accountId ?? reg.providers[provider].activeAccountId;
+          if (opts.preferSession && opts.preferVault) {
+            throw new AccswError('usage', 'Pass at most one of --prefer-session or --prefer-vault');
           }
-          if (!targetId) {
-            throw new AccswError('account_not_found', `No account or dir mapping found for ${provider}`);
-          }
-          const acc = manager.registry.resolveAccount(reg, provider, targetId);
-          const payload = await manager.vault.loadSecret(provider, acc.id);
-          if (!payload) {
-            throw new AccswError('credential_not_found', `Missing secret for ${acc.email}`);
-          }
-          const isDefaultActive = reg.providers[provider].activeAccountId === acc.id;
-
-          if (provider === 'claude') {
-            process.exitCode = await manager.claude.launchSession(acc, payload, args, {
-              isDefaultActive,
-              shareHistory: opts.shareHistory ?? reg.settings.claudeShareHistory,
-            });
-          } else if (provider === 'codex') {
-            process.exitCode = await manager.codex.launchSession(acc, payload, args);
-          } else {
-            process.exitCode = await manager.antigravity.launchSession(acc, payload, args, {
-              shareHistory: opts.shareHistory ?? reg.settings.agyShareHistory,
-            });
-          }
+          const resolveConflict = opts.preferSession
+            ? 'session'
+            : opts.preferVault
+              ? 'vault'
+              : undefined;
+          process.exitCode = await manager.launchSession(provider, accountArg, args, {
+            shareHistory: opts.shareHistory,
+            strictIsolation: Boolean(opts.isolate || opts.strictIsolation),
+            resolveConflict,
+          });
         },
       ),
     );

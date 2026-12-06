@@ -160,7 +160,7 @@ export async function runDoctor(
 
   // Pending switch/import transaction journals & preserved rollback before-images
   const locksDir = getLocksDir(home);
-  const canonicalScopes: TxJournalScope[] = [...ALL_PROVIDERS, 'import', 'preset'];
+  const canonicalScopes: TxJournalScope[] = [...ALL_PROVIDERS, 'import', 'preset', 'session'];
   for (const scope of canonicalScopes) {
     const res = await readValidatedTxJournal(home, scope);
     if (res.status === 'absent') continue;

@@ -347,7 +347,7 @@ export function renderBanner(title: string, subtitle?: string, phase = 0): strin
   const line = `${left}${' '.repeat(gap)}${right}`;
   return renderBox([line], {
     title: rainbowText('ACCSW', phase, true),
-    subtitle: fg(PALETTE.muted, 'v1.2.0-rc.2'),
+    subtitle: fg(PALETTE.muted, 'v1.2.0'),
     width,
     rainbowBorder: true,
   });

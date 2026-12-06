@@ -14,6 +14,7 @@ import {
   type OsSecurityBackend,
   type ProviderId,
   ProxyAwareHttpClient,
+  type QuotaDecisionSummary,
   type RegistryData,
   type RegistrySettings,
   RegistryStore,
@@ -27,11 +28,13 @@ import {
   createOsSecurityBackend,
   evaluateAutoSwitch,
   getAccswHome,
+  getAccountSessionDir,
   getDesktopSnapshotsDir,
   getLocksDir,
   legacyVaultV1Filename,
   redactSecrets,
   selectManualSwitchTarget,
+  summarizeQuotaDecision,
   withFileLock,
 } from '@accsw/core';
 import { z } from 'zod';
@@ -61,7 +64,10 @@ import {
   retargetCodexAuthWorkspace,
 } from './codex/auth.js';
 import { fetchCodexPaidWorkspaces, fetchCodexWorkspaceSeatTier } from './codex/api.js';
-import { coordinateCodexDaemon } from './codex/daemon.js';
+import {
+  coordinateCodexDaemon,
+  writeCodexSessionManifest,
+} from './codex/daemon.js';
 import { CodexAdapter } from './codex/index.js';
 import type { CaptureOptions, ProviderAdapter, SwitchOptions } from './index-types.js';
 import {
@@ -83,6 +89,7 @@ import {
   type PresetStepJournalEntry,
   type PresetStepStatus,
   type PresetTxJournal,
+  type SessionSyncTxJournal,
   type SwitchProviderTxJournal,
   type SwitchTxJournal,
   type TxJournalScope,
@@ -105,6 +112,7 @@ export {
   type PresetStepJournalEntry,
   type PresetStepStatus,
   type PresetTxJournal,
+  type SessionSyncTxJournal,
   type SwitchProviderTxJournal,
   type SwitchTxJournal,
   type TxJournalScope,
@@ -123,6 +131,7 @@ export interface AccountWithUsage {
   account: AccountRecord;
   active: boolean;
   usage: UsageSnapshot | null;
+  quotaDecision?: QuotaDecisionSummary;
 }
 
 export interface HealthAlert {
@@ -161,7 +170,13 @@ export interface SystemStateSnapshot {
 }
 
 export interface RepairAction {
-  kind: 'migrate_vault_v1' | 'migrate_desktop_snapshot' | 'reconcile_tx' | 'reconcile_import' | 'reconcile_preset';
+  kind:
+    | 'migrate_vault_v1'
+    | 'migrate_desktop_snapshot'
+    | 'reconcile_tx'
+    | 'reconcile_import'
+    | 'reconcile_preset'
+    | 'reconcile_session';
   target: string;
   txId?: string;
   status: 'planned' | 'applied' | 'skipped' | 'failed';
@@ -334,6 +349,7 @@ export class AccountSwitchManager {
             account,
             active: account.id === activeId,
             usage,
+            quotaDecision: summarizeQuotaDecision(account, usage, reg.settings.autoswitch),
           };
         }),
       );
@@ -533,7 +549,7 @@ export class AccountSwitchManager {
       const targetAcctId = sib.externalIds.chatgptAccountId!;
       const retargeted = retargetCodexAuthWorkspace(sourcePayloadSerialized, targetAcctId);
       await this.vault.saveSecret('codex', sib.id, retargeted);
-      await this.usageStore.clearError('codex', sib.id);
+      await this.usageStore.invalidateCredential('codex', sib.id, sha256Hex(retargeted));
       updatedIds.push(sib.id);
     }
 
@@ -656,25 +672,32 @@ export class AccountSwitchManager {
         const hasSiblingFallback =
           provider === 'codex' && Boolean(this.findCodexPersonalSibling(r, acc));
         if (acc.quarantined && !opts?.force && !hasSiblingFallback) return;
+        const initialPayload = await this.vault.loadSecret(provider, acc.id).catch(() => null);
+        const initialCredGen = initialPayload ? sha256Hex(initialPayload) : undefined;
         const lease = await this.usageStore.reserve(provider, acc.id, {
           force: opts?.force,
           ttlMs: offline ? 10_000 : undefined,
+          credentialGeneration: initialCredGen,
         });
         if (!lease.granted) return;
 
-        let payload = await this.vault.loadSecret(provider, acc.id);
+        let payload = initialPayload ?? (await this.vault.loadSecret(provider, acc.id));
         if (!payload) {
           await this.usageStore.recordFailure(provider, acc.id, 'missing_vault_secret', {
             leaseId: lease.leaseId,
+            generation: lease.generation,
+            credentialGeneration: initialCredGen,
           });
           return;
         }
+        let nextCredGen = initialCredGen;
 
         let borrowedFromSibling = false;
         if (provider === 'codex' && acc.quarantined && hasSiblingFallback) {
           const retargeted = await this.loadRetargetedCodexSiblingPayload(r, acc);
           if (retargeted) {
             payload = retargeted;
+            nextCredGen = sha256Hex(retargeted);
             borrowedFromSibling = true;
           }
         }
@@ -684,6 +707,7 @@ export class AccountSwitchManager {
           const synced = await adapter.syncLivePayloadIfActive(acc, payload).catch(() => null);
           if (synced) {
             payload = synced;
+            nextCredGen = sha256Hex(synced);
             await this.coordinator.runExclusive(async () => {
               if (await this.isProviderFreeOfPendingTx(provider)) {
                 await this.vault.saveSecret(provider, acc.id, synced);
@@ -719,6 +743,7 @@ export class AccountSwitchManager {
               });
             }
             if (res.updatedPayloadSerialized) {
+              nextCredGen = sha256Hex(res.updatedPayloadSerialized);
               await this.vault.saveSecret(provider, acc.id, res.updatedPayloadSerialized);
               if (isActive && adapter.persistActivePayload) {
                 await adapter.persistActivePayload(acc, res.updatedPayloadSerialized).catch(() => {});
@@ -758,12 +783,18 @@ export class AccountSwitchManager {
               });
             }
           });
-          await this.usageStore.recordSuccess(provider, acc.id, res.snapshot, lease.leaseId);
+          await this.usageStore.recordSuccess(provider, acc.id, res.snapshot, {
+            leaseId: lease.leaseId,
+            generation: lease.generation,
+            credentialGeneration: initialCredGen,
+            nextCredentialGeneration: nextCredGen,
+            slowPoll: Boolean(acc.disabled || acc.quarantined),
+          });
         } catch (err: unknown) {
           // Ignore stale failure if credential was replaced in the vault while this request was in flight.
           const latestPayload = await this.vault.loadSecret(provider, acc.id).catch(() => null);
           if (latestPayload && latestPayload !== payload) {
-            await this.usageStore.clearError(provider, acc.id);
+            await this.usageStore.invalidateCredential(provider, acc.id, sha256Hex(latestPayload));
             return;
           }
           const e = err as {
@@ -803,7 +834,13 @@ export class AccountSwitchManager {
                     }
                   }
                 });
-                await this.usageStore.recordSuccess(provider, acc.id, retryRes.snapshot, lease.leaseId);
+                await this.usageStore.recordSuccess(provider, acc.id, retryRes.snapshot, {
+                  leaseId: lease.leaseId,
+                  generation: lease.generation,
+                  credentialGeneration: initialCredGen,
+                  nextCredentialGeneration: sha256Hex(retargeted),
+                  slowPoll: Boolean(acc.disabled),
+                });
                 return;
               } catch {
                 // fall through to failure recording
@@ -830,6 +867,8 @@ export class AccountSwitchManager {
           await this.usageStore.recordFailure(provider, acc.id, e.code || e.message || 'fetch_failed', {
             retryAfterSeconds: e.retryAfterSeconds,
             leaseId: lease.leaseId,
+            generation: lease.generation,
+            credentialGeneration: initialCredGen,
             discardLastGood: e.discardLastGood,
           });
         }
@@ -844,7 +883,7 @@ export class AccountSwitchManager {
     const adapter = this.getAdapter(provider);
     return await this.coordinator.runExclusive(async (guard) => {
       guard.assertActive();
-      await this.assertNoBlockingJournal([provider, 'import', 'preset'], {
+      await this.assertNoBlockingJournal([provider, 'import', 'preset', 'session'], {
         allowValidPendingForce: false,
         context: `Capture (${provider})`,
         targetProvider: provider,
@@ -879,7 +918,7 @@ export class AccountSwitchManager {
   ): Promise<AccountRecord> {
     const saved = await this.coordinator.runExclusive(async (guard) => {
       guard.assertActive();
-      await this.assertNoBlockingJournal(['codex', 'import', 'preset'], {
+      await this.assertNoBlockingJournal(['codex', 'import', 'preset', 'session'], {
         allowValidPendingForce: false,
         context: 'Codex auth import',
         targetProvider: 'codex',
@@ -913,7 +952,7 @@ export class AccountSwitchManager {
   }): Promise<AccountRecord> {
     return await this.coordinator.runExclusive(async (guard) => {
       guard.assertActive();
-      await this.assertNoBlockingJournal(['antigravity', 'import', 'preset'], {
+      await this.assertNoBlockingJournal(['antigravity', 'import', 'preset', 'session'], {
         allowValidPendingForce: false,
         context: 'Commit Antigravity account',
         targetProvider: 'antigravity',
@@ -948,7 +987,11 @@ export class AccountSwitchManager {
     const saved = this.registry.upsertAccount(reg, captured.account);
     this.registry.setActiveAccount(reg, provider, saved.id);
     await this.vault.saveSecret(provider, saved.id, captured.payloadSerialized);
-    await this.usageStore.clearError(provider, saved.id);
+    await this.usageStore.invalidateCredential(
+      provider,
+      saved.id,
+      sha256Hex(captured.payloadSerialized),
+    );
     if (provider === 'codex') {
       await this.discoverCodexSiblingWorkspaces(reg, saved, captured.payloadSerialized);
       await this.propagateCodexTokenToSiblings(reg, saved, captured.payloadSerialized, reg);
@@ -962,7 +1005,7 @@ export class AccountSwitchManager {
   ): Promise<AccountRecord> {
     return await this.coordinator.runExclusive(async (guard) => {
       guard.assertActive();
-      await this.assertNoBlockingJournal(['claude', 'import', 'preset'], {
+      await this.assertNoBlockingJournal(['claude', 'import', 'preset', 'session'], {
         allowValidPendingForce: false,
         context: 'Add Claude token',
         targetProvider: 'claude',
@@ -976,6 +1019,11 @@ export class AccountSwitchManager {
         });
         const saved = this.registry.upsertAccount(reg, built.account);
         await this.vault.saveSecret('claude', saved.id, built.payloadSerialized);
+        await this.usageStore.invalidateCredential(
+          'claude',
+          saved.id,
+          sha256Hex(built.payloadSerialized),
+        );
         return saved;
       });
     });
@@ -1004,7 +1052,7 @@ export class AccountSwitchManager {
         context: `Switch (${provider})`,
         targetProvider: provider,
       });
-      await this.assertNoBlockingJournal(['import', 'preset'], {
+      await this.assertNoBlockingJournal(['import', 'preset', 'session'], {
         allowValidPendingForce: false,
         allowedPresetTxId: guard.allowedPresetTxId,
         context: `Switch (${provider})`,
@@ -1092,6 +1140,7 @@ export class AccountSwitchManager {
         if (healed) {
           payload = healed;
           await this.vault.saveSecret('codex', target.id, healed);
+          await this.usageStore.invalidateCredential('codex', target.id, sha256Hex(healed));
           await this.registry.mutate((draft) => {
             const found = draft.accounts.find((a) => a.provider === 'codex' && a.id === target.id);
             if (found) {
@@ -1295,10 +1344,11 @@ export class AccountSwitchManager {
     const events: AutoSwitchEvent[] = [];
 
     const computeBlockingReason = async (pid: ProviderId): Promise<string | null> => {
-      const [providerTx, importTx, presetTx] = await Promise.all([
+      const [providerTx, importTx, presetTx, sessionTx] = await Promise.all([
         readValidatedTxJournal(this.home, pid),
         readValidatedTxJournal(this.home, 'import'),
         readValidatedTxJournal(this.home, 'preset'),
+        readValidatedTxJournal(this.home, 'session'),
       ]);
       return providerTx.status !== 'absent'
         ? providerTx.status === 'valid'
@@ -1312,7 +1362,11 @@ export class AccountSwitchManager {
             ? presetTx.status === 'valid'
               ? 'pending_preset_recovery'
               : `preset_journal_${presetTx.status}`
-            : null;
+            : sessionTx.status !== 'absent' && this.journalTouchesProvider(sessionTx, pid)
+              ? sessionTx.status === 'valid'
+                ? 'pending_session_recovery'
+                : `session_journal_${sessionTx.status}`
+              : null;
     };
 
     for (const pid of targetProviders) {
@@ -1508,7 +1562,7 @@ export class AccountSwitchManager {
       for (const pid of ALL_PROVIDERS) {
         const query = preset.targets[pid];
         if (!query) continue;
-        await this.assertNoBlockingJournal([pid], {
+        await this.assertNoBlockingJournal([pid, 'session'], {
           allowValidPendingForce: Boolean(opts?.force),
           context: `Preset "${preset.name}" (${pid})`,
           targetProvider: pid,
@@ -1760,7 +1814,7 @@ export class AccountSwitchManager {
   ): Promise<AccountRecord[]> {
     return await this.coordinator.runExclusive(async (guard) => {
       guard.assertActive();
-      await this.assertNoBlockingJournal([provider, 'import', 'preset'], {
+      await this.assertNoBlockingJournal([provider, 'import', 'preset', 'session'], {
         allowValidPendingForce: false,
         context: `Remove accounts (${provider})`,
         targetProvider: provider,
@@ -1966,7 +2020,7 @@ export class AccountSwitchManager {
     if (planned.length === 0) return { imported: 0, skipped: 0 };
 
     const involvedProviders = [...new Set(planned.map((p) => p.account.provider))];
-    await this.assertNoBlockingJournal(['import', ...involvedProviders, 'preset'], {
+    await this.assertNoBlockingJournal(['import', ...involvedProviders, 'preset', 'session'], {
       allowValidPendingForce: false,
       context: 'Import',
     });
@@ -2134,6 +2188,11 @@ export class AccountSwitchManager {
       journal.phase = 'committed_verified';
       await updateTxJournalIfOwned(this.home, 'import', txId, journal);
       committedVerified = true;
+      for (const entry of beforePayload.entries) {
+        await this.usageStore
+          .invalidateCredential(entry.provider, entry.accountId, entry.intendedSecretHash)
+          .catch(() => {});
+      }
     } catch (err) {
       if (committedVerified) {
         throw err;
@@ -2395,7 +2454,7 @@ export class AccountSwitchManager {
     }
     return await this.coordinator.runExclusive(async (guard) => {
       guard.assertActive();
-      await this.assertNoBlockingJournal([...ALL_PROVIDERS, 'import', 'preset'], {
+      await this.assertNoBlockingJournal([...ALL_PROVIDERS, 'import', 'preset', 'session'], {
         allowValidPendingForce: false,
         context: 'Legacy migration',
       });
@@ -2405,6 +2464,118 @@ export class AccountSwitchManager {
         registryStore: this.registry,
         vault: this.vault,
       });
+    });
+  }
+
+  public async launchSession(
+    provider: ProviderId,
+    accountQuery: string | undefined,
+    args: string[],
+    opts?: {
+      cwd?: string;
+      shareHistory?: boolean;
+      strictIsolation?: boolean;
+      resolveConflict?: 'session' | 'vault';
+      executable?: string;
+      onBeforeVaultAdopt?: () => Promise<void> | void;
+    },
+  ): Promise<number> {
+    await this.assertNoBlockingJournal([provider, 'import', 'preset', 'session'], {
+      allowValidPendingForce: false,
+      context: `Session launch (${provider})`,
+      targetProvider: provider,
+    });
+
+    const reg = await this.registry.load();
+    let targetId = accountQuery;
+    if (!targetId) {
+      const mapped = this.registry.resolveDirMapping(reg, provider, opts?.cwd ?? process.cwd());
+      targetId = mapped?.accountId ?? reg.providers[provider].activeAccountId;
+    }
+    if (!targetId) {
+      throw new AccswError('account_not_found', `No account or dir mapping found for ${provider}`);
+    }
+    const acc = this.registry.resolveAccount(reg, provider, targetId);
+    const payload = await this.vault.loadSecret(provider, acc.id);
+    if (!payload) {
+      throw new AccswError('credential_not_found', `Missing secret for ${acc.email}`);
+    }
+    const isDefaultActive = reg.providers[provider].activeAccountId === acc.id;
+
+    if (provider === 'claude') {
+      return await this.claude.launchSession(acc, payload, args, {
+        isDefaultActive,
+        shareHistory: opts?.shareHistory ?? reg.settings.claudeShareHistory,
+        strictIsolation: Boolean(opts?.strictIsolation),
+        executable: opts?.executable,
+      });
+    }
+
+    if (provider === 'codex') {
+      return await this.codex.launchSession(acc, payload, args, {
+        executable: opts?.executable,
+        resolveConflict: opts?.resolveConflict,
+        adoptSessionToVault: async (sessionAuthRaw, sessionFingerprint) => {
+          const sessionDir = getAccountSessionDir(this.home, 'codex', acc.id);
+          await this.coordinator.runExclusive(async (guard) => {
+            guard.assertActive();
+            await this.assertNoBlockingJournal(['codex', 'import', 'preset', 'session'], {
+              allowValidPendingForce: false,
+              context: 'Codex session credential sync',
+              targetProvider: 'codex',
+            });
+
+            const sessionTx: SessionSyncTxJournal = {
+              schemaVersion: 1,
+              txId: crypto.randomUUID(),
+              kind: 'session_sync',
+              provider: 'session',
+              targetProvider: 'codex',
+              accountId: acc.id,
+              sessionDir,
+              targetFingerprint: sessionFingerprint,
+              ...(acc.externalIds.recordKey ? { expectedRecordKey: acc.externalIds.recordKey } : {}),
+              phase: 'syncing_vault',
+              startedAt: new Date().toISOString(),
+            };
+            await createTxJournalIfAbsent(this.home, sessionTx);
+
+            try {
+              await opts?.onBeforeVaultAdopt?.();
+              await this.vault.saveSecret('codex', acc.id, sessionAuthRaw);
+              const readback = await this.vault.loadSecret('codex', acc.id);
+              if (!readback || sha256Hex(readback) !== sessionFingerprint) {
+                throw new AccswError(
+                  'credential_write_failed',
+                  `Vault readback verification failed during Codex session sync for ${acc.id}`,
+                );
+              }
+
+              sessionTx.phase = 'updating_manifest';
+              await updateTxJournalIfOwned(this.home, 'session', sessionTx.txId, sessionTx);
+
+              await this.usageStore.invalidateCredential('codex', acc.id, sessionFingerprint);
+              const regLatest = await this.registry.load();
+              await this.propagateCodexTokenToSiblings(regLatest, acc, sessionAuthRaw).catch(
+                () => {},
+              );
+
+              await clearTxJournalIfOwned(this.home, 'session', sessionTx.txId);
+            } catch (err) {
+              sessionTx.phase = 'needs_recovery';
+              sessionTx.error = redactSecrets(err instanceof Error ? err.message : String(err));
+              await updateTxJournalIfOwned(this.home, 'session', sessionTx.txId, sessionTx).catch(
+                () => {},
+              );
+              throw err;
+            }
+          });
+        },
+      });
+    }
+
+    return await this.antigravity.launchSession(acc, payload, args, {
+      shareHistory: opts?.shareHistory ?? reg.settings.agyShareHistory,
     });
   }
 
@@ -2430,10 +2601,13 @@ export class AccountSwitchManager {
     }
 
     // Capture preview txIds OUTSIDE coordinator strictly to detect ownership drift during lock wait (A03/F02).
+    const includeSessionScope = !opts?.provider || opts.provider === 'codex';
     const previewTxIds = new Map<TxJournalScope, string>();
     const scopesToPreview: TxJournalScope[] = opts?.provider
-      ? [...providersToCheck]
-      : [...providersToCheck, 'import', 'preset'];
+      ? includeSessionScope
+        ? [...providersToCheck, 'session']
+        : [...providersToCheck]
+      : [...providersToCheck, 'import', 'preset', 'session'];
     if (reconcileTx) {
       for (const scope of scopesToPreview) {
         const res = await readValidatedTxJournal(this.home, scope);
@@ -2483,6 +2657,16 @@ export class AccountSwitchManager {
             opts,
           );
           if (presetAction) actions.push(presetAction);
+        }
+
+        if (includeSessionScope) {
+          const sessionAction = await this.reconcileSessionSyncJournalWithGuard(
+            guard,
+            false,
+            previewTxIds.get('session'),
+            opts,
+          );
+          if (sessionAction) actions.push(sessionAction);
         }
       }
 
@@ -2609,6 +2793,16 @@ export class AccountSwitchManager {
           undefined,
         );
         if (presetAction) actions.push(presetAction);
+      }
+
+      if (!opts?.provider || opts.provider === 'codex') {
+        const sessionAction = await this.reconcileSessionSyncJournalWithGuard(
+          null,
+          true,
+          undefined,
+          undefined,
+        );
+        if (sessionAction) actions.push(sessionAction);
       }
     }
 
@@ -3359,15 +3553,171 @@ export class AccountSwitchManager {
     };
   }
 
+  private async reconcileSessionSyncJournalWithGuard(
+    guard: MutationGuard | null,
+    dryRun: boolean,
+    previewTxId: string | undefined,
+    opts?: {
+      onBeforeJournalCleanup?: (scope: TxJournalScope, txId: string) => Promise<void> | void;
+    },
+  ): Promise<RepairAction | null> {
+    if (!dryRun) {
+      guard?.assertActive();
+    }
+    const res = await readValidatedTxJournal(this.home, 'session');
+    if (res.status === 'absent') {
+      return previewTxId
+        ? {
+            kind: 'reconcile_session',
+            target: 'session',
+            txId: previewTxId,
+            status: 'skipped',
+            detail: `Session sync journal ${previewTxId} was already cleared before coordinator lock acquisition.`,
+          }
+        : null;
+    }
+
+    if (res.status !== 'valid') {
+      const reason =
+        res.status === 'unsupported_version'
+          ? `Unsupported schemaVersion ${res.schemaVersion}`
+          : redactSecrets(res.reason);
+      return {
+        kind: 'reconcile_session',
+        target: 'session',
+        status: 'failed',
+        detail: `${res.status} session journal (${reason}); left untouched.`,
+      };
+    }
+
+    const tx = res.journal as SessionSyncTxJournal;
+    if (!dryRun && previewTxId && tx.txId !== previewTxId) {
+      return {
+        kind: 'reconcile_session',
+        target: 'session',
+        txId: tx.txId,
+        status: 'skipped',
+        detail: `Session journal ownership changed during lock wait (${previewTxId} -> ${tx.txId}); aborted recovery.`,
+      };
+    }
+
+    const existingVaultRaw = await this.vault
+      .loadSecret(tx.targetProvider, tx.accountId)
+      .catch(() => null);
+    const vaultAlreadyMatches =
+      existingVaultRaw !== null && sha256Hex(existingVaultRaw) === tx.targetFingerprint;
+
+    const sessionAuthPath = path.join(tx.sessionDir, 'auth.json');
+    const sessionAuthRaw = await fsp.readFile(sessionAuthPath, 'utf8').catch(() => null);
+    let sessionValidAndMatches = false;
+    let sessionExpMs: number | undefined;
+    let parsedUserId: string | undefined;
+    let parsedWorkspaceId: string | undefined;
+    if (sessionAuthRaw && sha256Hex(sessionAuthRaw) === tx.targetFingerprint) {
+      try {
+        const parsed = parseCodexAuthJson(sessionAuthRaw);
+        const idOk =
+          !tx.expectedRecordKey ||
+          parsed.recordKey === tx.expectedRecordKey ||
+          parsed.authMode === 'apikey';
+        if (idOk) {
+          sessionValidAndMatches = true;
+          parsedUserId = parsed.chatgptUserId;
+          parsedWorkspaceId = parsed.chatgptAccountId;
+          const exp = parsed.accessTokenExpiresAt
+            ? Date.parse(parsed.accessTokenExpiresAt)
+            : Number.NaN;
+          if (Number.isFinite(exp)) sessionExpMs = exp;
+        }
+      } catch {
+        sessionValidAndMatches = false;
+      }
+    }
+
+    if (!vaultAlreadyMatches && !sessionValidAndMatches) {
+      return {
+        kind: 'reconcile_session',
+        target: tx.accountId,
+        txId: tx.txId,
+        status: 'failed',
+        detail: `Interrupted session sync ${tx.txId} for ${tx.accountId} cannot verify source session auth.json; left journal intact.`,
+      };
+    }
+
+    if (dryRun) {
+      return {
+        kind: 'reconcile_session',
+        target: tx.accountId,
+        txId: tx.txId,
+        status: 'planned',
+        detail: vaultAlreadyMatches
+          ? `Verified vault already has session credential ${tx.targetFingerprint.slice(0, 8)}; apply would sync manifest and clear tx-session.`
+          : `Would finish verified Codex session vault adoption (${tx.targetFingerprint.slice(0, 8)}) for ${tx.accountId} and clear tx-session.`,
+      };
+    }
+
+    if (!guard) {
+      throw new AccswError(
+        'internal_error',
+        'reconcileSessionSyncJournalWithGuard requires active coordinator guard',
+      );
+    }
+
+    if (!vaultAlreadyMatches && sessionAuthRaw) {
+      await this.vault.saveSecret(tx.targetProvider, tx.accountId, sessionAuthRaw);
+      const readback = await this.vault.loadSecret(tx.targetProvider, tx.accountId);
+      if (!readback || sha256Hex(readback) !== tx.targetFingerprint) {
+        return {
+          kind: 'reconcile_session',
+          target: tx.accountId,
+          txId: tx.txId,
+          status: 'failed',
+          detail: `Vault readback failed while recovering session sync ${tx.txId}; kept journal intact.`,
+        };
+      }
+      await this.usageStore.invalidateCredential(
+        tx.targetProvider,
+        tx.accountId,
+        tx.targetFingerprint,
+      );
+    }
+
+    await writeCodexSessionManifest(tx.sessionDir, {
+      schemaVersion: 1,
+      provider: 'codex',
+      accountId: tx.accountId,
+      ...(tx.expectedRecordKey ? { recordKey: tx.expectedRecordKey } : {}),
+      ...(parsedUserId ? { chatgptUserId: parsedUserId } : {}),
+      ...(parsedWorkspaceId ? { chatgptAccountId: parsedWorkspaceId } : {}),
+      lastSyncedFingerprint: tx.targetFingerprint,
+      ...(sessionExpMs !== undefined ? { lastSyncedAccessExpMs: sessionExpMs } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+
+    await opts?.onBeforeJournalCleanup?.('session', tx.txId);
+    const cleared = await clearTxJournalIfOwned(this.home, 'session', tx.txId);
+    return {
+      kind: 'reconcile_session',
+      target: tx.accountId,
+      txId: tx.txId,
+      status: cleared ? 'applied' : 'failed',
+      detail: cleared
+        ? `Reconciled interrupted Codex session sync ${tx.txId} for ${tx.accountId} idempotently.`
+        : `Session journal ${tx.txId} ownership changed before cleanup.`,
+    };
+  }
+
   private async isProviderFreeOfPendingTx(provider: ProviderId): Promise<boolean> {
-    const [providerTx, importTx, presetTx] = await Promise.all([
+    const [providerTx, importTx, presetTx, sessionTx] = await Promise.all([
       readValidatedTxJournal(this.home, provider),
       readValidatedTxJournal(this.home, 'import'),
       readValidatedTxJournal(this.home, 'preset'),
+      readValidatedTxJournal(this.home, 'session'),
     ]);
     if (providerTx.status !== 'absent') return false;
     if (importTx.status !== 'absent' && this.journalTouchesProvider(importTx, provider)) return false;
     if (presetTx.status !== 'absent' && this.journalTouchesProvider(presetTx, provider)) return false;
+    if (sessionTx.status !== 'absent' && this.journalTouchesProvider(sessionTx, provider)) return false;
     return true;
   }
 
@@ -3375,6 +3725,7 @@ export class AccountSwitchManager {
     if (res.status !== 'valid') return true;
     const j = res.journal;
     if (j.kind === 'switch') return j.provider === provider;
+    if (j.kind === 'session_sync') return j.targetProvider === provider;
     if (j.kind === 'preset') return j.steps.some((s) => s.provider === provider);
     if (j.affectedKeys.length === 0) return true;
     return j.affectedKeys.some((k) => k.provider === provider);
@@ -3415,14 +3766,20 @@ export class AccountSwitchManager {
         continue;
       }
 
-      if (scope === 'import' || scope === 'preset' || !opts.allowValidPendingForce) {
-        const txLabel = scope === 'import' || scope === 'preset' ? scope : 'switch';
+      if (
+        scope === 'import' ||
+        scope === 'preset' ||
+        scope === 'session' ||
+        !opts.allowValidPendingForce
+      ) {
+        const txLabel =
+          scope === 'import' || scope === 'preset' || scope === 'session' ? scope : 'switch';
         throw new AccswError(
           'state_conflict',
           `Pending ${txLabel} transaction (${res.journal.phase}) exists for ${scope} (blocks ${opts.context}).`,
           {
             hint:
-              scope === 'import' || scope === 'preset'
+              scope === 'import' || scope === 'preset' || scope === 'session'
                 ? 'Run "accsw doctor" and "accsw repair --dry-run" to inspect and recover pending transaction.'
                 : 'Run "accsw doctor" and "accsw repair --dry-run" to reconcile, or pass --force to recover.',
           },

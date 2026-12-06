@@ -141,4 +141,182 @@ describe('UsageStore & weekly pace', () => {
     });
     expect(fBig?.retryAfterAt).toBe(new Date(t0 + 100 + 180_000).toISOString());
   });
+
+  it('ignores superseded delayed success and discardLastGood failure after lease expiry', async () => {
+    const store = new UsageStore(path.join(getAccswHome(), 'usage-store-gen-test'));
+    const t0 = Date.parse('2026-12-06T10:00:00Z');
+
+    const leaseA = await store.reserve('codex', 'acc-gen', { nowMs: t0 });
+    expect(leaseA.granted).toBe(true);
+    expect(leaseA.generation).toBe(1);
+
+    // After lease (>30s) expires, Lease B reserves generation 2 and records 68%
+    const tB = t0 + 35_000;
+    const leaseB = await store.reserve('codex', 'acc-gen', { nowMs: tB });
+    expect(leaseB.granted).toBe(true);
+    expect(leaseB.generation).toBe(2);
+
+    await store.recordSuccess(
+      'codex',
+      'acc-gen',
+      {
+        provider: 'codex',
+        accountId: 'acc-gen',
+        fiveHour: { usedPct: 68, remainingPct: 32 },
+        fetchedAt: new Date(tB + 100).toISOString(),
+        source: 'api',
+      },
+      { leaseId: leaseB.leaseId, generation: leaseB.generation, nowMs: tB + 200 },
+    );
+
+    // Delayed Lease A arrives late with 12% and generation 1 -> MUST be ignored without mutating B's snapshot
+    const lateSuccess = await store.recordSuccess(
+      'codex',
+      'acc-gen',
+      {
+        provider: 'codex',
+        accountId: 'acc-gen',
+        fiveHour: { usedPct: 12, remainingPct: 88 },
+        fetchedAt: new Date(t0 + 500).toISOString(),
+        source: 'api',
+      },
+      { leaseId: leaseA.leaseId, generation: leaseA.generation, nowMs: tB + 500 },
+    );
+    expect(lateSuccess.ignored).toBe(true);
+
+    const afterLateSuccess = await store.getCached('codex', 'acc-gen', tB + 600);
+    expect(afterLateSuccess?.fiveHour?.usedPct).toBe(68);
+    expect(afterLateSuccess?.stale).toBe(false);
+
+    // Delayed Lease A failure with discardLastGood: true MUST ALSO be ignored
+    const lateFailure = await store.recordFailure('codex', 'acc-gen', 'token_revoked', {
+      leaseId: leaseA.leaseId,
+      generation: leaseA.generation,
+      discardLastGood: true,
+      nowMs: tB + 700,
+    });
+    expect(lateFailure?.ignored).toBe(true);
+
+    const rawCache = await import('node:fs/promises').then((m) => m.readFile(store.cachePath, 'utf8'));
+    const parsed = JSON.parse(rawCache) as {
+      entries: Record<string, { consecutiveErrors: number; lastGood?: { fiveHour?: { usedPct?: number } }; lastError?: string }>;
+    };
+    const entry = parsed.entries['codex::acc-gen']!;
+    expect(entry.lastGood?.fiveHour?.usedPct).toBe(68);
+    expect(entry.consecutiveErrors).toBe(0);
+    expect(entry.lastError).toBeUndefined();
+  });
+
+  it('rejects stale in-flight commit after invalidateCredential and preserves Provider Retry-After on force', async () => {
+    const store = new UsageStore(path.join(getAccswHome(), 'usage-store-credgen-test'));
+    const t0 = Date.parse('2026-12-06T11:00:00Z');
+
+    const lease1 = await store.reserve('claude', 'acc-cred', {
+      nowMs: t0,
+      credentialGeneration: 'cred-v1',
+    });
+    expect(lease1.granted).toBe(true);
+
+    // Credential rotated externally while poll is in flight
+    await store.invalidateCredential('claude', 'acc-cred', 'cred-v2');
+
+    const staleCommit = await store.recordSuccess(
+      'claude',
+      'acc-cred',
+      {
+        provider: 'claude',
+        accountId: 'acc-cred',
+        fiveHour: { usedPct: 90, remainingPct: 10 },
+        fetchedAt: new Date(t0).toISOString(),
+        source: 'api',
+      },
+      {
+        leaseId: lease1.leaseId,
+        generation: lease1.generation,
+        credentialGeneration: 'cred-v1',
+        nowMs: t0 + 500,
+      },
+    );
+    expect(staleCommit.ignored).toBe(true);
+    await expect(store.getCached('claude', 'acc-cred', t0 + 600)).resolves.toBeNull();
+
+    // Provider Retry-After survives reserve({ force: true }) until expiry unless ignoreRetryAfter: true
+    const lease2 = await store.reserve('claude', 'acc-cred', {
+      nowMs: t0 + 1_000,
+      credentialGeneration: 'cred-v2',
+    });
+    expect(lease2.granted).toBe(true);
+    await store.recordFailure('claude', 'acc-cred', 'http-429', {
+      retryAfterSeconds: 120,
+      leaseId: lease2.leaseId,
+      generation: lease2.generation,
+      credentialGeneration: 'cred-v2',
+      nowMs: t0 + 1_100,
+    });
+
+    const forcedDuringRa = await store.reserve('claude', 'acc-cred', {
+      force: true,
+      nowMs: t0 + 30_000,
+    });
+    expect(forcedDuringRa.granted).toBe(false);
+
+    const afterRa = await store.reserve('claude', 'acc-cred', {
+      force: true,
+      nowMs: t0 + 125_000,
+    });
+    expect(afterRa.granted).toBe(true);
+  });
+
+  it('handles backward wall-clock jump cleanly and applies adaptive nextPollAt for imminent resets and slowPoll', async () => {
+    const store = new UsageStore(path.join(getAccswHome(), 'usage-store-adaptive-test'));
+    const t0 = Date.parse('2026-12-06T12:00:00Z');
+
+    // Imminent 5h reset in 20s -> nextPollAt aligned near reset + 5s (earlier than 60s default TTL)
+    const l1 = await store.reserve('codex', 'acc-adapt', { nowMs: t0 });
+    expect(l1.granted).toBe(true);
+    await store.recordSuccess(
+      'codex',
+      'acc-adapt',
+      {
+        provider: 'codex',
+        accountId: 'acc-adapt',
+        fiveHour: {
+          usedPct: 95,
+          remainingPct: 5,
+          resetsAt: new Date(t0 + 20_000).toISOString(),
+        },
+        fetchedAt: new Date(t0).toISOString(),
+        source: 'api',
+      },
+      { leaseId: l1.leaseId, generation: l1.generation, nowMs: t0 + 100 },
+    );
+
+    const tooEarly = await store.reserve('codex', 'acc-adapt', { nowMs: t0 + 20_000 });
+    expect(tooEarly.granted).toBe(false);
+
+    const rightAfterReset = await store.reserve('codex', 'acc-adapt', { nowMs: t0 + 26_000 });
+    expect(rightAfterReset.granted).toBe(true);
+
+    // slowPoll extends normal interval to 4 * ttlMs (240s for codex)
+    await store.recordSuccess(
+      'codex',
+      'acc-adapt',
+      {
+        provider: 'codex',
+        accountId: 'acc-adapt',
+        fiveHour: { usedPct: 10, remainingPct: 90 },
+        fetchedAt: new Date(t0 + 26_100).toISOString(),
+        source: 'api',
+      },
+      { leaseId: rightAfterReset.leaseId, generation: rightAfterReset.generation, slowPoll: true, nowMs: t0 + 26_200 },
+    );
+    const blockedUnderSlow = await store.reserve('codex', 'acc-adapt', { nowMs: t0 + 150_000 });
+    expect(blockedUnderSlow.granted).toBe(false);
+    const allowedAfterSlow = await store.reserve('codex', 'acc-adapt', { nowMs: t0 + 26_200 + 245_000 });
+    expect(allowedAfterSlow.granted).toBe(true);
+
+    // Backward clock jump (1 hour earlier) does not lock out lease acquisition
+    const jumpedBack = await store.reserve('codex', 'acc-adapt', { nowMs: t0 - 3_600_000 });
+    expect(jumpedBack.granted).toBe(true);
+  });
 });
