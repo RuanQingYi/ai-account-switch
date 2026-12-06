@@ -4,6 +4,13 @@ All notable changes to `accsw` are documented in this file.
 
 The format follows Keep a Changelog conventions and semantic versioning.
 
+## [1.2.1] — 2026-12-06
+
+### Fixed
+
+- **macOS Keychain in-place update prompt/hang:** Existing Keychain items are now updated with `-U` without re-sending ACL flags (`-T`/`-A`), preserving existing least-privilege ACLs without triggering macOS GUI authorization prompts on account switches or headless CI runners.
+- **Auto-switch scheduler rapid toggle race:** Prevented a rapid stop/start toggle during an active tick from releasing lock ownership out from under the newly restarted scheduler.
+
 ## [1.2.0] — 2026-12-06
 
 ### Added & Hardened

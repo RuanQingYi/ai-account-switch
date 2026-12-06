@@ -82,13 +82,39 @@ describe('macOS Keychain write hardening & wrap-key safety', () => {
     expect(spawnCalls[0]!.args).toEqual(['-i']);
     expect(spawnCalls[0]!.args.join(' ')).not.toContain(secret);
     expect(spawnCalls[0]!.args.join(' ')).not.toContain(secretHex);
+    // Updating existing item uses -U WITHOUT -T or -A (avoids SecKeychainItemSetAccess UI prompt)
     expect(spawnCalls[0]!.stdinText).toContain('add-generic-password -U');
     expect(spawnCalls[0]!.stdinText).toContain(`-X ${secretHex}`);
-    expect(spawnCalls[0]!.stdinText).toContain('-T "/usr/bin/security"');
-    expect(spawnCalls[0]!.stdinText).not.toMatch(/(?:^|\s)-A(?:\s|$)/);
+    expect(spawnCalls[0]!.stdinText).not.toMatch(/(?:^|\s)-[AT](?:\s|$)/);
 
     // Failed update preserved the predecessor item intact
     await expect(backend.readCredential('Claude Code', 'alice')).resolves.toBe('previous-secret');
+
+    // Creating a brand-new item ('bob') passes -T "/usr/bin/security" (without -U and without -A)
+    const bobSecret = 'sk-ant-oat01-bob-new-secret-999';
+    const bobHex = Buffer.from(bobSecret, 'utf8').toString('hex');
+    const createSpawns: Array<{ args: string[]; stdinText: string }> = [];
+    const createBackend = new PosixOsSecurityBackend({
+      platform: 'darwin',
+      keychainPath: '/tmp/test-login.keychain-db',
+      trustedAppPaths: ['/usr/bin/security'],
+      execRunner: async () => {
+        const err = new Error('could not be found in the keychain') as Error & { code?: number };
+        err.code = 44;
+        throw err;
+      },
+      spawnRunner: async (_file, args, stdinText) => {
+        createSpawns.push({ args, stdinText });
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    });
+    await createBackend.writeCredential('Claude Code', 'bob', bobSecret);
+    expect(createSpawns).toHaveLength(1);
+    expect(createSpawns[0]!.args).toEqual(['-i']);
+    expect(createSpawns[0]!.stdinText).toContain('add-generic-password -s "Claude Code" -a "bob"');
+    expect(createSpawns[0]!.stdinText).toContain(`-X ${bobHex}`);
+    expect(createSpawns[0]!.stdinText).toContain('-T "/usr/bin/security"');
+    expect(createSpawns[0]!.stdinText).not.toMatch(/(?:^|\s)-[AU](?:\s|$)/);
   });
 
   it('rejects control characters in Keychain attributes before invoking helper', async () => {
