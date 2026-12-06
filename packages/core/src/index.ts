@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './paths.js';
+export * from './os-lock.js';
 export * from './fs-atomic.js';
 export * from './os-security/index.js';
 export * from './vault.js';

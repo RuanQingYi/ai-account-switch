@@ -191,6 +191,7 @@ export type AccswErrorCode =
   | 'credential_error'
   | 'credential_write_failed'
   | 'lock_timeout'
+  | 'lock_error'
   | 'oauth_error'
   | 'quota_error'
   | 'state_conflict'

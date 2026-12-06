@@ -3,7 +3,17 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { assertPathSafeToWrite } from './testing/write-guard.js';
-import { AccswError } from './types.js';
+import { withFileLock } from './os-lock.js';
+
+export {
+  type FileLockOptions,
+  type OsLockBackend,
+  type OsLockHandle,
+  canonicalizeLockPath,
+  getDefaultOsLockBackend,
+  withDirectoryLock,
+  withFileLock,
+} from './os-lock.js';
 
 export async function ensurePrivateDir(dirPath: string): Promise<void> {
   assertPathSafeToWrite(dirPath, 'ensurePrivateDir');
@@ -42,6 +52,17 @@ export async function atomicWriteFile(
       await fsp.rename(tmpPath, filePath);
       if (process.platform !== 'win32') {
         await fsp.chmod(filePath, mode).catch(() => {});
+        // Best-effort directory entry durability on POSIX filesystems
+        await fsp
+          .open(dir, fs.constants.O_RDONLY)
+          .then(async (dfh) => {
+            try {
+              await dfh.sync();
+            } finally {
+              await dfh.close();
+            }
+          })
+          .catch(() => {});
       }
       return;
     } catch (err: unknown) {
@@ -167,140 +188,4 @@ function formatBackupTimestamp(d: Date): string {
     `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-` +
     `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`
   );
-}
-
-export interface FileLockOptions {
-  timeoutMs?: number;
-  stalenessMs?: number;
-  touchIntervalMs?: number;
-}
-
-export async function withFileLock<T>(
-  lockDir: string,
-  fn: () => Promise<T>,
-  opts: FileLockOptions = {},
-): Promise<T> {
-  assertPathSafeToWrite(lockDir, 'withFileLock');
-  const timeoutMs = opts.timeoutMs ?? 9000;
-  const stalenessMs = opts.stalenessMs ?? 15000;
-  const touchIntervalMs = opts.touchIntervalMs ?? 3000;
-
-  await ensurePrivateDir(path.dirname(lockDir));
-  const start = Date.now();
-
-  while (true) {
-    try {
-      await fsp.mkdir(lockDir);
-      break;
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'EEXIST') throw err;
-    }
-
-    if (Date.now() - start > timeoutMs) {
-      throw new AccswError(
-        'lock_timeout',
-        `Could not acquire lock ${path.basename(lockDir)} within ${timeoutMs}ms`,
-        { hint: 'Another process may be writing credentials; retry in a few seconds.' },
-      );
-    }
-
-    try {
-      const st = await fsp.stat(lockDir);
-      const deadOwner = await isLockOwnerDead(lockDir);
-      if (deadOwner || Date.now() - st.mtimeMs > stalenessMs) {
-        await removeIfStillStale(lockDir, stalenessMs);
-        continue;
-      }
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        await sleep(30);
-        continue;
-      }
-    }
-
-    await sleep(100 + Math.floor(Math.random() * 100));
-  }
-
-  // Record owner PID best-effort so abrupt child crashes allow prompt stale-lock recovery
-  const ownerFile = path.join(lockDir, 'owner.json');
-  await fsp
-    .writeFile(ownerFile, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), 'utf8')
-    .catch(() => {});
-
-  let released = false;
-  const timer = setInterval(() => {
-    if (released) return;
-    const now = new Date();
-    fsp.utimes(lockDir, now, now).catch(() => {});
-  }, touchIntervalMs);
-  timer.unref?.();
-
-  try {
-    return await fn();
-  } finally {
-    released = true;
-    clearInterval(timer);
-    await fsp.unlink(ownerFile).catch(() => {});
-    await fsp.rmdir(lockDir).catch(() => {});
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return code === 'EPERM';
-  }
-}
-
-async function isLockOwnerDead(lockDir: string): Promise<boolean> {
-  const raw = await fsp.readFile(path.join(lockDir, 'owner.json'), 'utf8').catch(() => null);
-  if (!raw) return false;
-  try {
-    const parsed = JSON.parse(raw) as { pid?: unknown };
-    if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0 && parsed.pid !== process.pid) {
-      return !isPidAlive(parsed.pid);
-    }
-  } catch {
-    return false;
-  }
-  return false;
-}
-
-async function removeIfStillStale(lockDir: string, stalenessMs: number): Promise<boolean> {
-  const takeover = `${lockDir}.takeover`;
-  try {
-    await fsp.mkdir(takeover);
-  } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
-      const st = await fsp.lstat(takeover).catch(() => null);
-      if (st && Date.now() - st.mtimeMs > 5000) {
-        await fsp.rmdir(takeover).catch(() => fsp.unlink(takeover).catch(() => {}));
-      }
-    }
-    return false;
-  }
-
-  try {
-    const st = await fsp.stat(lockDir).catch(() => null);
-    if (!st) return false;
-    const deadOwner = await isLockOwnerDead(lockDir);
-    if (!deadOwner && Date.now() - st.mtimeMs <= stalenessMs) {
-      return false;
-    }
-    await fsp.unlink(path.join(lockDir, 'owner.json')).catch(() => {});
-    await fsp.rmdir(lockDir);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    await fsp.rmdir(takeover).catch(() => {});
-  }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
