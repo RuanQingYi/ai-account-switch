@@ -1,6 +1,6 @@
 {
   "name": "accsw",
-  "version": "1.2.0-rc.2",
+  "version": "1.2.0",
   "description": "Unified CLI, interactive TUI, and localhost Web UI to manage and switch accounts across Claude Code, OpenAI Codex, and Google Antigravity.",
   "license": "MIT",
   "author": "NgThanhY <phing.25th7@gmail.com>",

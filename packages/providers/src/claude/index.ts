@@ -444,7 +444,12 @@ export class ClaudeAdapter implements ProviderAdapter {
     account: AccountRecord,
     payloadSerialized: string,
     args: string[],
-    opts: { isDefaultActive: boolean; shareHistory?: boolean },
+    opts: {
+      isDefaultActive: boolean;
+      shareHistory?: boolean;
+      strictIsolation?: boolean;
+      executable?: string;
+    },
   ): Promise<number> {
     const payload = JSON.parse(payloadSerialized) as ClaudeSlotPayload;
     return launchClaudeSession({
@@ -453,8 +458,10 @@ export class ClaudeAdapter implements ProviderAdapter {
       payload,
       args,
       shareHistory: opts.shareHistory ?? true,
+      strictIsolation: Boolean(opts.strictIsolation),
       osSecurity: this.osSecurity,
       isDefaultActive: opts.isDefaultActive,
+      executable: opts.executable,
     });
   }
 }

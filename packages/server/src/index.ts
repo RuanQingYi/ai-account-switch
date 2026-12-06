@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AutoSwitchEvent } from '@accsw/core';
-import type { AccountSwitchManager } from '@accsw/providers';
+import { type AccountSwitchManager, SharedAutoSwitchScheduler } from '@accsw/providers';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { type ServerRuntimeState, createApiRouter } from './routes.js';
@@ -73,19 +73,7 @@ export function createAccswApp(opts: CreateAppOptions): {
 
   const events = new EventEmitter();
   const app = new Hono();
-
-  let timer: NodeJS.Timeout | null = null;
-  let generation = 0;
-  let activeTick: Promise<void> | null = null;
-  let pendingReschedule = false;
   const autoSwitchEvents: AutoSwitchEvent[] = [];
-
-  const clearScheduledTimer = () => {
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-  };
 
   const resolvePollIntervalMs = async (): Promise<number> => {
     try {
@@ -98,65 +86,36 @@ export function createAccswApp(opts: CreateAppOptions): {
     }
   };
 
-  const scheduleNext = (gen: number) => {
-    void resolvePollIntervalMs().then((delayMs) => {
-      if (gen !== generation || !runtime.autoSwitchRunning) return;
-      clearScheduledTimer();
-      timer = setTimeout(() => {
-        timer = null;
-        if (gen !== generation || !runtime.autoSwitchRunning) return;
-        runSingleFlightTick(gen);
-      }, delayMs);
-      timer.unref?.();
-    });
-  };
-
-  const runSingleFlightTick = (gen: number) => {
-    if (gen !== generation || !runtime.autoSwitchRunning || activeTick) return;
-    activeTick = (async () => {
-      try {
-        const evs = await opts.manager.runAutoSwitchTick();
-        if (gen !== generation || !runtime.autoSwitchRunning) return;
-        autoSwitchEvents.push(...evs);
-        if (autoSwitchEvents.length > 100) {
-          autoSwitchEvents.splice(0, autoSwitchEvents.length - 100);
-        }
-        events.emit('broadcast', { type: 'autoswitch_tick', events: evs });
-        if (evs.some((e) => e.event === 'switch')) {
-          events.emit('broadcast', { type: 'state_updated', ts: new Date().toISOString() });
-        }
-      } catch {
-        // background tick never throws unhandled
-      } finally {
-        activeTick = null;
-        if (!runtime.autoSwitchRunning) {
-          pendingReschedule = false;
-        } else if (pendingReschedule) {
-          pendingReschedule = false;
-          runSingleFlightTick(generation);
-        } else if (gen === generation) {
-          scheduleNext(gen);
-        }
+  const scheduler = new SharedAutoSwitchScheduler({
+    home: opts.manager.home,
+    runTick: () => opts.manager.runAutoSwitchTick(),
+    getIntervalMs: resolvePollIntervalMs,
+    onEvents: (evs) => {
+      if (!runtime.autoSwitchRunning) return;
+      autoSwitchEvents.push(...evs);
+      if (autoSwitchEvents.length > 100) {
+        autoSwitchEvents.splice(0, autoSwitchEvents.length - 100);
       }
-    })();
-  };
+      events.emit('broadcast', { type: 'autoswitch_tick', events: evs });
+      if (evs.some((e) => e.event === 'switch')) {
+        events.emit('broadcast', { type: 'state_updated', ts: new Date().toISOString() });
+      }
+    },
+  });
 
   const runtime: ServerRuntimeState = {
     autoSwitchRunning: false,
     autoSwitchEvents,
     toggleAutoSwitch(running: boolean) {
-      generation += 1;
-      clearScheduledTimer();
       runtime.autoSwitchRunning = running;
       if (running) {
-        if (activeTick) {
-          pendingReschedule = true;
+        if (scheduler.isRunning()) {
+          scheduler.triggerReschedule();
         } else {
-          pendingReschedule = false;
-          runSingleFlightTick(generation);
+          scheduler.start(true);
         }
       } else {
-        pendingReschedule = false;
+        void scheduler.stop();
       }
     },
   };
@@ -297,10 +256,8 @@ export function createAccswApp(opts: CreateAppOptions): {
       boundPort = port;
     },
     async stopBackground() {
-      runtime.toggleAutoSwitch(false);
-      if (activeTick) {
-        await activeTick.catch(() => {});
-      }
+      runtime.autoSwitchRunning = false;
+      await scheduler.stop();
     },
   };
 }

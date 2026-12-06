@@ -22,6 +22,7 @@ export interface ClaudeSessionOptions {
   payload: ClaudeSlotPayload;
   args: string[];
   shareHistory: boolean;
+  strictIsolation?: boolean;
   osSecurity: import('@accsw/core').OsSecurityBackend;
   isDefaultActive: boolean;
   executable?: string;
@@ -103,7 +104,7 @@ export async function prepareClaudeSessionDir(opts: {
 
 export async function launchClaudeSession(opts: ClaudeSessionOptions): Promise<number> {
   const bin = opts.executable ?? 'claude';
-  if (opts.isDefaultActive) {
+  if (opts.isDefaultActive && !opts.strictIsolation) {
     return await spawnPassThrough(bin, opts.args, process.env);
   }
 

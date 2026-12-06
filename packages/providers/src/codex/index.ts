@@ -317,13 +317,28 @@ export class CodexAdapter implements ProviderAdapter {
     );
   }
 
-  async launchSession(account: AccountRecord, payloadSerialized: string, args: string[]): Promise<number> {
+  async launchSession(
+    account: AccountRecord,
+    payloadSerialized: string,
+    args: string[],
+    opts?: {
+      executable?: string;
+      resolveConflict?: 'session' | 'vault';
+      adoptSessionToVault?: (sessionAuthRaw: string, sessionFingerprint: string) => Promise<void>;
+    },
+  ): Promise<number> {
     return launchCodexSession({
       home: this.home,
       accountId: account.id,
       authRaw: payloadSerialized,
       args,
       codexHomeDefault: getCodexHome(),
+      executable: opts?.executable,
+      expectedRecordKey: account.externalIds.recordKey,
+      expectedUserId: account.externalIds.chatgptUserId,
+      expectedAccountId: account.externalIds.chatgptAccountId,
+      resolveConflict: opts?.resolveConflict,
+      adoptSessionToVault: opts?.adoptSessionToVault,
     });
   }
 }

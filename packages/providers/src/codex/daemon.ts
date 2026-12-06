@@ -1,9 +1,19 @@
+import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { AccswError, type SwitchImpact, atomicWriteFile, ensurePrivateDir, getAccountSessionDir } from '@accsw/core';
+import {
+  AccswError,
+  type SwitchImpact,
+  atomicWriteFile,
+  ensurePrivateDir,
+  getAccountSessionDir,
+  getLocksDir,
+  withFileLock,
+} from '@accsw/core';
+import { parseCodexAuthJson } from './auth.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -118,6 +128,288 @@ export async function coordinateCodexDaemon(opts: {
   }
 }
 
+export interface CodexSessionManifestV1 {
+  schemaVersion: 1;
+  provider: 'codex';
+  accountId: string;
+  recordKey?: string;
+  chatgptUserId?: string;
+  chatgptAccountId?: string;
+  lastSyncedFingerprint: string;
+  lastSyncedAccessExpMs?: number;
+  updatedAt: string;
+}
+
+export interface ReconcileCodexSessionResult {
+  sessionHome: string;
+  action: 'seeded' | 'unchanged' | 'adopted_session' | 'synced_vault' | 'active_kept';
+  activeFingerprint: string;
+}
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+export function getCodexSessionManifestPath(sessionHome: string): string {
+  return path.join(sessionHome, 'session-manifest.json');
+}
+
+export async function readCodexSessionManifest(
+  sessionHome: string,
+): Promise<CodexSessionManifestV1 | null> {
+  const raw = await fs.promises.readFile(getCodexSessionManifestPath(sessionHome), 'utf8').catch(() => null);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<CodexSessionManifestV1>;
+    if (
+      parsed?.schemaVersion === 1 &&
+      parsed.provider === 'codex' &&
+      typeof parsed.accountId === 'string' &&
+      typeof parsed.lastSyncedFingerprint === 'string'
+    ) {
+      return parsed as CodexSessionManifestV1;
+    }
+  } catch {
+    // Ignore corrupt manifest
+  }
+  return null;
+}
+
+export async function writeCodexSessionManifest(
+  sessionHome: string,
+  manifest: CodexSessionManifestV1,
+): Promise<void> {
+  await atomicWriteFile(
+    getCodexSessionManifestPath(sessionHome),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+    0o600,
+  );
+}
+
+function codexFreshnessTimestamps(rawAuth: string): { expMs: number; refreshMs: number } {
+  try {
+    const parsed = parseCodexAuthJson(rawAuth);
+    const expMs = parsed.accessTokenExpiresAt ? Date.parse(parsed.accessTokenExpiresAt) : 0;
+    const refreshMs = parsed.lastRefresh ? Date.parse(parsed.lastRefresh) : 0;
+    return {
+      expMs: Number.isFinite(expMs) ? expMs : 0,
+      refreshMs: Number.isFinite(refreshMs) ? refreshMs : 0,
+    };
+  } catch {
+    return { expMs: 0, refreshMs: 0 };
+  }
+}
+
+export function isCodexAuthStrictlyNewer(candidateRaw: string, baselineRaw: string): boolean {
+  if (!candidateRaw || !baselineRaw || candidateRaw === baselineRaw) return false;
+  const cand = codexFreshnessTimestamps(candidateRaw);
+  const base = codexFreshnessTimestamps(baselineRaw);
+  if (cand.expMs > 0 && base.expMs > 0 && cand.expMs !== base.expMs) {
+    return cand.expMs > base.expMs;
+  }
+  if (cand.refreshMs > 0 && base.refreshMs > 0 && cand.refreshMs !== base.refreshMs) {
+    return cand.refreshMs > base.refreshMs;
+  }
+  return false;
+}
+
+async function readLiveSessionPids(activePath: string): Promise<number[]> {
+  const raw = await fs.promises.readFile(activePath, 'utf8').catch(() => null);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as { pids?: unknown };
+    if (!Array.isArray(parsed?.pids)) return [];
+    return parsed.pids.filter(
+      (p): p is number => typeof p === 'number' && Number.isInteger(p) && p > 0 && isPidAlive(p),
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function registerSessionPid(activePath: string, pid: number): Promise<void> {
+  const pids = await readLiveSessionPids(activePath);
+  if (!pids.includes(pid)) pids.push(pid);
+  await atomicWriteFile(activePath, `${JSON.stringify({ pids }, null, 2)}\n`, 0o600);
+}
+
+async function unregisterSessionPid(activePath: string, pid: number): Promise<void> {
+  const pids = (await readLiveSessionPids(activePath)).filter((p) => p !== pid);
+  if (pids.length === 0) {
+    await fs.promises.unlink(activePath).catch(() => {});
+  } else {
+    await atomicWriteFile(activePath, `${JSON.stringify({ pids }, null, 2)}\n`, 0o600);
+  }
+}
+
+export function getCodexSessionLockPath(home: string, accountId: string): string {
+  const key = crypto.createHash('sha256').update(accountId, 'utf8').digest('hex').slice(0, 16);
+  return path.join(getLocksDir(home), `session-codex-${key}.lock`);
+}
+
+export async function reconcileCodexSessionBeforeLaunch(opts: {
+  home: string;
+  accountId: string;
+  authRaw: string;
+  expectedRecordKey?: string;
+  expectedUserId?: string;
+  expectedAccountId?: string;
+  resolveConflict?: 'session' | 'vault';
+  adoptSessionToVault?: (sessionAuthRaw: string, sessionFingerprint: string) => Promise<void>;
+  registerOwnerPid?: number;
+}): Promise<ReconcileCodexSessionResult> {
+  const sessionHome = getAccountSessionDir(opts.home, 'codex', opts.accountId);
+  const lockPath = getCodexSessionLockPath(opts.home, opts.accountId);
+
+  return await withFileLock(lockPath, async () => {
+    await ensurePrivateDir(sessionHome);
+    const sessionAuthPath = path.join(sessionHome, 'auth.json');
+    const activePath = path.join(sessionHome, 'session-active.json');
+    const sessionAuthRaw = await fs.promises.readFile(sessionAuthPath, 'utf8').catch(() => null);
+    const manifest = await readCodexSessionManifest(sessionHome);
+
+    const vaultParsed = parseCodexAuthJson(opts.authRaw);
+    const vaultFp = sha256Hex(opts.authRaw);
+    const baseExpMs = vaultParsed.accessTokenExpiresAt
+      ? Date.parse(vaultParsed.accessTokenExpiresAt)
+      : undefined;
+
+    const saveManifest = async (fp: string, expMs?: number) => {
+      await writeCodexSessionManifest(sessionHome, {
+        schemaVersion: 1,
+        provider: 'codex',
+        accountId: opts.accountId,
+        recordKey: opts.expectedRecordKey ?? vaultParsed.recordKey,
+        chatgptUserId: opts.expectedUserId ?? vaultParsed.chatgptUserId,
+        chatgptAccountId: opts.expectedAccountId ?? vaultParsed.chatgptAccountId,
+        lastSyncedFingerprint: fp,
+        ...(expMs !== undefined && Number.isFinite(expMs) ? { lastSyncedAccessExpMs: expMs } : {}),
+        updatedAt: new Date().toISOString(),
+      });
+    };
+
+    const finishWithPid = async (
+      action: ReconcileCodexSessionResult['action'],
+      activeFingerprint: string,
+    ): Promise<ReconcileCodexSessionResult> => {
+      if (opts.registerOwnerPid !== undefined) {
+        await registerSessionPid(activePath, opts.registerOwnerPid);
+      }
+      return { sessionHome, action, activeFingerprint };
+    };
+
+    if (!sessionAuthRaw) {
+      await atomicWriteFile(sessionAuthPath, opts.authRaw, 0o600);
+      await saveManifest(vaultFp, baseExpMs);
+      return await finishWithPid('seeded', vaultFp);
+    }
+
+    let sessionParsed: ReturnType<typeof parseCodexAuthJson>;
+    try {
+      sessionParsed = parseCodexAuthJson(sessionAuthRaw);
+    } catch (err) {
+      throw new AccswError(
+        'state_conflict',
+        `Isolated Codex session auth.json for ${opts.accountId} is invalid/corrupt; kept both session and vault copies untouched.`,
+        { cause: err },
+      );
+    }
+
+    // Strict identity match against expected recordKey / user+workspace
+    const targetRecordKey = opts.expectedRecordKey ?? vaultParsed.recordKey;
+    const targetUserId = opts.expectedUserId ?? vaultParsed.chatgptUserId;
+    const targetWorkspaceId = opts.expectedAccountId ?? vaultParsed.chatgptAccountId;
+    const identityMatches =
+      sessionParsed.authMode === vaultParsed.authMode &&
+      (sessionParsed.authMode === 'apikey' ||
+        (Boolean(targetRecordKey) && sessionParsed.recordKey === targetRecordKey) ||
+        (Boolean(targetUserId) &&
+          Boolean(targetWorkspaceId) &&
+          sessionParsed.chatgptUserId === targetUserId &&
+          sessionParsed.chatgptAccountId === targetWorkspaceId));
+
+    if (!identityMatches) {
+      throw new AccswError(
+        'state_conflict',
+        `Isolated Codex session auth identity (${sessionParsed.recordKey ?? sessionParsed.email ?? 'unknown'}) does not match account ${opts.accountId} (${targetRecordKey ?? 'unknown'}); retained both copies.`,
+      );
+    }
+
+    const sessionFp = sha256Hex(sessionAuthRaw);
+    const sessionExpMs = sessionParsed.accessTokenExpiresAt
+      ? Date.parse(sessionParsed.accessTokenExpiresAt)
+      : undefined;
+
+    if (sessionFp === vaultFp) {
+      if (!manifest || manifest.lastSyncedFingerprint !== vaultFp) {
+        await saveManifest(vaultFp, baseExpMs);
+      }
+      return await finishWithPid('unchanged', sessionFp);
+    }
+
+    const activePids = await readLiveSessionPids(activePath);
+    const otherActiveRunning = activePids.some((p) => p !== opts.registerOwnerPid);
+
+    const adoptSession = async () => {
+      if (opts.adoptSessionToVault) {
+        await opts.adoptSessionToVault(sessionAuthRaw, sessionFp);
+      }
+      await saveManifest(sessionFp, sessionExpMs);
+      return await finishWithPid('adopted_session', sessionFp);
+    };
+
+    const syncVaultToSession = async () => {
+      if (otherActiveRunning) {
+        return await finishWithPid('active_kept', sessionFp);
+      }
+      await atomicWriteFile(sessionAuthPath, opts.authRaw, 0o600);
+      await saveManifest(vaultFp, baseExpMs);
+      return await finishWithPid('synced_vault', vaultFp);
+    };
+
+    if (opts.resolveConflict === 'session') {
+      return await adoptSession();
+    }
+    if (opts.resolveConflict === 'vault') {
+      return await syncVaultToSession();
+    }
+
+    const baseFp = manifest?.lastSyncedFingerprint;
+    const vaultChanged = baseFp
+      ? vaultFp !== baseFp
+      : isCodexAuthStrictlyNewer(opts.authRaw, sessionAuthRaw);
+    const sessionChanged = baseFp
+      ? sessionFp !== baseFp
+      : isCodexAuthStrictlyNewer(sessionAuthRaw, opts.authRaw);
+
+    if (sessionChanged && !vaultChanged && !isCodexAuthStrictlyNewer(opts.authRaw, sessionAuthRaw)) {
+      return await adoptSession();
+    }
+
+    if (vaultChanged && !sessionChanged && !isCodexAuthStrictlyNewer(sessionAuthRaw, opts.authRaw)) {
+      return await syncVaultToSession();
+    }
+
+    throw new AccswError(
+      'state_conflict',
+      `Codex isolated session auth and vault credential have diverged for ${opts.accountId}; kept both copies untouched.`,
+      {
+        hint: 'Re-run with --prefer-session to adopt the session token into vault, or --prefer-vault to overwrite idle session.',
+      },
+    );
+  });
+}
+
 export async function launchCodexSession(opts: {
   home: string;
   accountId: string;
@@ -125,10 +417,26 @@ export async function launchCodexSession(opts: {
   args: string[];
   codexHomeDefault: string;
   executable?: string;
+  expectedRecordKey?: string;
+  expectedUserId?: string;
+  expectedAccountId?: string;
+  resolveConflict?: 'session' | 'vault';
+  adoptSessionToVault?: (sessionAuthRaw: string, sessionFingerprint: string) => Promise<void>;
 }): Promise<number> {
-  const sessionHome = getAccountSessionDir(opts.home, 'codex', opts.accountId);
-  await ensurePrivateDir(sessionHome);
-  await atomicWriteFile(path.join(sessionHome, 'auth.json'), opts.authRaw, 0o600);
+  const reconciled = await reconcileCodexSessionBeforeLaunch({
+    home: opts.home,
+    accountId: opts.accountId,
+    authRaw: opts.authRaw,
+    expectedRecordKey: opts.expectedRecordKey,
+    expectedUserId: opts.expectedUserId,
+    expectedAccountId: opts.expectedAccountId,
+    resolveConflict: opts.resolveConflict,
+    adoptSessionToVault: opts.adoptSessionToVault,
+    registerOwnerPid: process.pid,
+  });
+  const sessionHome = reconciled.sessionHome;
+  const lockPath = getCodexSessionLockPath(opts.home, opts.accountId);
+  const activePath = path.join(sessionHome, 'session-active.json');
 
   const defaultConfigToml = path.join(opts.codexHomeDefault, 'config.toml');
   const sessionConfigToml = path.join(sessionHome, 'config.toml');
@@ -137,14 +445,20 @@ export async function launchCodexSession(opts: {
   }
 
   const exe = opts.executable ?? (await resolveCodexExecutable(opts.codexHomeDefault)) ?? 'codex';
-  return await new Promise<number>((resolve, reject) => {
-    const child = spawn(exe, opts.args, {
-      stdio: 'inherit',
-      env: { ...process.env, CODEX_HOME: sessionHome },
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      const child = spawn(exe, opts.args, {
+        stdio: 'inherit',
+        env: { ...process.env, CODEX_HOME: sessionHome },
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve(code ?? 0));
     });
-    child.on('error', reject);
-    child.on('close', (code) => resolve(code ?? 0));
-  });
+  } finally {
+    await withFileLock(lockPath, async () => {
+      await unregisterSessionPid(activePath, process.pid);
+    }).catch(() => {});
+  }
 }
 
 export function detectCodexAppBinary(overridePath?: string): string | null {
