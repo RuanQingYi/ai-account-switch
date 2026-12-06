@@ -18,4 +18,6 @@ export * from './antigravity/oauth.js';
 export * from './antigravity/usage.js';
 export * from './migrate/index.js';
 export * from './migrate/doctor.js';
+export * from './tx-journal.js';
+export * from './identity-resolver.js';
 export * from './manager.js';

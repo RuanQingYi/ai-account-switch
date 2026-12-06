@@ -207,7 +207,8 @@ export async function withFileLock<T>(
 
     try {
       const st = await fsp.stat(lockDir);
-      if (Date.now() - st.mtimeMs > stalenessMs) {
+      const deadOwner = await isLockOwnerDead(lockDir);
+      if (deadOwner || Date.now() - st.mtimeMs > stalenessMs) {
         await removeIfStillStale(lockDir, stalenessMs);
         continue;
       }
@@ -220,6 +221,12 @@ export async function withFileLock<T>(
 
     await sleep(100 + Math.floor(Math.random() * 100));
   }
+
+  // Record owner PID best-effort so abrupt child crashes allow prompt stale-lock recovery
+  const ownerFile = path.join(lockDir, 'owner.json');
+  await fsp
+    .writeFile(ownerFile, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), 'utf8')
+    .catch(() => {});
 
   let released = false;
   const timer = setInterval(() => {
@@ -234,8 +241,33 @@ export async function withFileLock<T>(
   } finally {
     released = true;
     clearInterval(timer);
+    await fsp.unlink(ownerFile).catch(() => {});
     await fsp.rmdir(lockDir).catch(() => {});
   }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
+  }
+}
+
+async function isLockOwnerDead(lockDir: string): Promise<boolean> {
+  const raw = await fsp.readFile(path.join(lockDir, 'owner.json'), 'utf8').catch(() => null);
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0 && parsed.pid !== process.pid) {
+      return !isPidAlive(parsed.pid);
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 async function removeIfStillStale(lockDir: string, stalenessMs: number): Promise<boolean> {
@@ -254,9 +286,12 @@ async function removeIfStillStale(lockDir: string, stalenessMs: number): Promise
 
   try {
     const st = await fsp.stat(lockDir).catch(() => null);
-    if (!st || Date.now() - st.mtimeMs <= stalenessMs) {
+    if (!st) return false;
+    const deadOwner = await isLockOwnerDead(lockDir);
+    if (!deadOwner && Date.now() - st.mtimeMs <= stalenessMs) {
       return false;
     }
+    await fsp.unlink(path.join(lockDir, 'owner.json')).catch(() => {});
     await fsp.rmdir(lockDir);
     return true;
   } catch {
