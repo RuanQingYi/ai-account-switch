@@ -65,6 +65,10 @@ import { coordinateCodexDaemon } from './codex/daemon.js';
 import { CodexAdapter } from './codex/index.js';
 import type { CaptureOptions, ProviderAdapter, SwitchOptions } from './index-types.js';
 import {
+  MutationCoordinator,
+  type MutationGuard,
+} from './coordinator.js';
+import {
   type LiveIdentityResolution,
   resolveAntigravityLiveIdentity,
   resolveClaudeLiveIdentity,
@@ -83,12 +87,14 @@ import {
   type SwitchTxJournal,
   type TxJournalScope,
   clearTxJournalIfOwned,
+  createTxJournalIfAbsent,
   getImportBeforeImageFilename,
   getImportBeforeImagePath,
   getSwitchTxJournalPath,
   readPendingTxJournal,
   readValidatedTxJournal,
   resolveImportBeforeImagePath,
+  updateTxJournalIfOwned,
   writeTxJournal,
 } from './tx-journal.js';
 
@@ -103,10 +109,12 @@ export {
   type SwitchTxJournal,
   type TxJournalScope,
   clearTxJournalIfOwned,
+  createTxJournalIfAbsent,
   getImportBeforeImagePath,
   getSwitchTxJournalPath,
   readPendingTxJournal,
   readValidatedTxJournal,
+  updateTxJournalIfOwned,
   writeTxJournal,
 };
 
@@ -166,6 +174,7 @@ interface ImportBeforeImageEntry {
   priorAccountRecord: AccountRecord | null;
   priorSecret: string | null;
   intendedAccountId: string;
+  intendedAccountRecord?: AccountRecord;
   intendedSecretHash: string;
 }
 
@@ -178,6 +187,18 @@ interface ImportBeforeImagePayload {
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function accountsLogicallyEqual(a: AccountRecord, b: AccountRecord): boolean {
+  return (
+    a.id === b.id &&
+    a.provider === b.provider &&
+    a.slot === b.slot &&
+    a.email === b.email &&
+    (a.alias ?? undefined) === (b.alias ?? undefined) &&
+    a.authMethod === b.authMethod &&
+    JSON.stringify(a.externalIds ?? {}) === JSON.stringify(b.externalIds ?? {})
+  );
 }
 
 export interface RepairReport {
@@ -260,6 +281,7 @@ export class AccountSwitchManager {
   public readonly claude: ClaudeAdapter;
   public readonly codex: CodexAdapter;
   public readonly antigravity: AntigravityAdapter;
+  private readonly coordinator: MutationCoordinator;
 
   constructor(opts?: {
     home?: string;
@@ -276,6 +298,7 @@ export class AccountSwitchManager {
     this.claude = new ClaudeAdapter(this.home, this.osSecurity, this.http);
     this.codex = new CodexAdapter(this.home, this.http);
     this.antigravity = new AntigravityAdapter(this.home, this.osSecurity, this.http);
+    this.coordinator = new MutationCoordinator(this.home);
   }
 
   public getAdapter(provider: ProviderId) {
@@ -661,10 +684,14 @@ export class AccountSwitchManager {
           const synced = await adapter.syncLivePayloadIfActive(acc, payload).catch(() => null);
           if (synced) {
             payload = synced;
-            await this.vault.saveSecret(provider, acc.id, synced);
-            if (provider === 'codex') {
-              await this.propagateCodexTokenToSiblings(r, acc, synced).catch(() => {});
-            }
+            await this.coordinator.runExclusive(async () => {
+              if (await this.isProviderFreeOfPendingTx(provider)) {
+                await this.vault.saveSecret(provider, acc.id, synced);
+                if (provider === 'codex') {
+                  await this.propagateCodexTokenToSiblings(r, acc, synced).catch(() => {});
+                }
+              }
+            }).catch(() => {});
           }
         }
 
@@ -674,58 +701,63 @@ export class AccountSwitchManager {
             claudeHeaderProbe: r.settings.claudeHeaderProbe,
             claudeFableProbe: r.settings.claudeFableProbe,
           });
-          if (borrowedFromSibling) {
-            await this.vault.saveSecret(provider, acc.id, payload);
-          }
-          if (!res.quarantined && (borrowedFromSibling || acc.quarantined || acc.quarantineReason)) {
-            await this.registry.mutate((draft) => {
-              const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
-              if (found) {
-                found.quarantined = false;
-                delete found.quarantineReason;
-                delete found.quarantinedFingerprint;
-              }
-            });
-          }
-          if (res.updatedPayloadSerialized) {
-            await this.vault.saveSecret(provider, acc.id, res.updatedPayloadSerialized);
-            if (isActive && adapter.persistActivePayload) {
-              await adapter.persistActivePayload(acc, res.updatedPayloadSerialized).catch(() => {});
+          await this.coordinator.runExclusive(async () => {
+            if (!(await this.isProviderFreeOfPendingTx(provider))) {
+              return;
             }
-          }
-          if (res.quarantined) {
-            await this.registry.mutate((draft) => {
-              const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
-              if (found) {
-                found.quarantined = true;
-                found.quarantineReason = res.quarantined;
-              }
-            });
-          }
-          const resolvedPlan = res.snapshot.plan ?? acc.plan;
-          const isOrgPlan = resolvedPlan === 'Team' || resolvedPlan === 'Business' || resolvedPlan === 'Enterprise';
-          const resolvedSeatTier = isOrgPlan ? res.snapshot.seatTier ?? acc.seatTier : undefined;
-          const seatCheckedAtRaw = acc.metadata?.seatCheckedAt;
-          const seatCheckedAtMs = typeof seatCheckedAtRaw === 'string' ? Date.parse(seatCheckedAtRaw) : 0;
-          const needSeatMeta =
-            Boolean(res.snapshot.seatTier) && (!Number.isFinite(seatCheckedAtMs) || Date.now() - seatCheckedAtMs >= 600_000);
-          if (
-            (res.snapshot.plan && res.snapshot.plan !== acc.plan) ||
-            resolvedSeatTier !== acc.seatTier ||
-            needSeatMeta
-          ) {
-            await this.registry.mutate((draft) => {
-              const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
-              if (found) {
-                if (res.snapshot.plan && res.snapshot.plan !== found.plan) found.plan = res.snapshot.plan;
-                if (resolvedSeatTier) found.seatTier = resolvedSeatTier;
-                else delete found.seatTier;
-                if (res.snapshot.seatTier) {
-                  found.metadata = { ...found.metadata, seatCheckedAt: new Date().toISOString() };
+            if (borrowedFromSibling) {
+              await this.vault.saveSecret(provider, acc.id, payload);
+            }
+            if (!res.quarantined && (borrowedFromSibling || acc.quarantined || acc.quarantineReason)) {
+              await this.registry.mutate((draft) => {
+                const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
+                if (found) {
+                  found.quarantined = false;
+                  delete found.quarantineReason;
+                  delete found.quarantinedFingerprint;
                 }
+              });
+            }
+            if (res.updatedPayloadSerialized) {
+              await this.vault.saveSecret(provider, acc.id, res.updatedPayloadSerialized);
+              if (isActive && adapter.persistActivePayload) {
+                await adapter.persistActivePayload(acc, res.updatedPayloadSerialized).catch(() => {});
               }
-            });
-          }
+            }
+            if (res.quarantined) {
+              await this.registry.mutate((draft) => {
+                const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
+                if (found) {
+                  found.quarantined = true;
+                  found.quarantineReason = res.quarantined;
+                }
+              });
+            }
+            const resolvedPlan = res.snapshot.plan ?? acc.plan;
+            const isOrgPlan = resolvedPlan === 'Team' || resolvedPlan === 'Business' || resolvedPlan === 'Enterprise';
+            const resolvedSeatTier = isOrgPlan ? res.snapshot.seatTier ?? acc.seatTier : undefined;
+            const seatCheckedAtRaw = acc.metadata?.seatCheckedAt;
+            const seatCheckedAtMs = typeof seatCheckedAtRaw === 'string' ? Date.parse(seatCheckedAtRaw) : 0;
+            const needSeatMeta =
+              Boolean(res.snapshot.seatTier) && (!Number.isFinite(seatCheckedAtMs) || Date.now() - seatCheckedAtMs >= 600_000);
+            if (
+              (res.snapshot.plan && res.snapshot.plan !== acc.plan) ||
+              resolvedSeatTier !== acc.seatTier ||
+              needSeatMeta
+            ) {
+              await this.registry.mutate((draft) => {
+                const found = draft.accounts.find((a) => a.provider === provider && a.id === acc.id);
+                if (found) {
+                  if (res.snapshot.plan && res.snapshot.plan !== found.plan) found.plan = res.snapshot.plan;
+                  if (resolvedSeatTier) found.seatTier = resolvedSeatTier;
+                  else delete found.seatTier;
+                  if (res.snapshot.seatTier) {
+                    found.metadata = { ...found.metadata, seatCheckedAt: new Date().toISOString() };
+                  }
+                }
+              });
+            }
+          });
           await this.usageStore.recordSuccess(provider, acc.id, res.snapshot, lease.leaseId);
         } catch (err: unknown) {
           // Ignore stale failure if credential was replaced in the vault while this request was in flight.
@@ -810,21 +842,29 @@ export class AccountSwitchManager {
     opts?: Omit<CaptureOptions, 'slot'>,
   ): Promise<AccountRecord> {
     const adapter = this.getAdapter(provider);
-    return await this.registry.mutate(async (reg) => {
-      const slot = this.registry.nextSlot(reg, provider);
-      const agyAccounts = reg.accounts.filter((a) => a.provider === provider);
-      const knownIds = agyAccounts.map((a) => a.id);
-      const captured =
-        provider === 'antigravity'
-          ? await this.antigravity.captureCurrentAccount({
-              ...opts,
-              slot,
-              knownAccountIds: knownIds,
-              existingAccounts: agyAccounts,
-            })
-          : await adapter.captureCurrentAccount({ ...opts, slot });
+    return await this.coordinator.runExclusive(async (guard) => {
+      guard.assertActive();
+      await this.assertNoBlockingJournal([provider, 'import', 'preset'], {
+        allowValidPendingForce: false,
+        context: `Capture (${provider})`,
+        targetProvider: provider,
+      });
+      return await this.registry.mutate(async (reg) => {
+        const slot = this.registry.nextSlot(reg, provider);
+        const agyAccounts = reg.accounts.filter((a) => a.provider === provider);
+        const knownIds = agyAccounts.map((a) => a.id);
+        const captured =
+          provider === 'antigravity'
+            ? await this.antigravity.captureCurrentAccount({
+                ...opts,
+                slot,
+                knownAccountIds: knownIds,
+                existingAccounts: agyAccounts,
+              })
+            : await adapter.captureCurrentAccount({ ...opts, slot });
 
-      return this.commitCapturedCodexOrProvider(reg, provider, captured);
+        return this.commitCapturedCodexOrProvider(reg, provider, captured);
+      });
     });
   }
 
@@ -837,14 +877,22 @@ export class AccountSwitchManager {
       restartDaemon?: boolean;
     },
   ): Promise<AccountRecord> {
-    const saved = await this.registry.mutate(async (reg) => {
-      const slot = this.registry.nextSlot(reg, 'codex');
-      const captured = await this.codex.buildAccountFromAuthRaw(raw, {
-        slot,
-        alias: opts?.alias,
-        emailOverride: opts?.emailOverride,
+    const saved = await this.coordinator.runExclusive(async (guard) => {
+      guard.assertActive();
+      await this.assertNoBlockingJournal(['codex', 'import', 'preset'], {
+        allowValidPendingForce: false,
+        context: 'Codex auth import',
+        targetProvider: 'codex',
       });
-      return this.commitCapturedCodexOrProvider(reg, 'codex', captured);
+      return await this.registry.mutate(async (reg) => {
+        const slot = this.registry.nextSlot(reg, 'codex');
+        const captured = await this.codex.buildAccountFromAuthRaw(raw, {
+          slot,
+          alias: opts?.alias,
+          emailOverride: opts?.emailOverride,
+        });
+        return this.commitCapturedCodexOrProvider(reg, 'codex', captured);
+      });
     });
 
     if (opts?.activateLive !== false) {
@@ -863,11 +911,19 @@ export class AccountSwitchManager {
     account: AccountRecord;
     payloadSerialized: string;
   }): Promise<AccountRecord> {
-    return await this.registry.mutate(async (reg) => {
-      const slot = this.registry.nextSlot(reg, 'antigravity');
-      return this.commitCapturedCodexOrProvider(reg, 'antigravity', {
-        account: { ...captured.account, slot },
-        payloadSerialized: captured.payloadSerialized,
+    return await this.coordinator.runExclusive(async (guard) => {
+      guard.assertActive();
+      await this.assertNoBlockingJournal(['antigravity', 'import', 'preset'], {
+        allowValidPendingForce: false,
+        context: 'Commit Antigravity account',
+        targetProvider: 'antigravity',
+      });
+      return await this.registry.mutate(async (reg) => {
+        const slot = this.registry.nextSlot(reg, 'antigravity');
+        return this.commitCapturedCodexOrProvider(reg, 'antigravity', {
+          account: { ...captured.account, slot },
+          payloadSerialized: captured.payloadSerialized,
+        });
       });
     });
   }
@@ -904,16 +960,24 @@ export class AccountSwitchManager {
     rawToken: string,
     opts?: { email?: string; alias?: string },
   ): Promise<AccountRecord> {
-    return await this.registry.mutate(async (reg) => {
-      const slot = this.registry.nextSlot(reg, 'claude');
-      const built = await this.claude.buildAccountFromToken(rawToken, {
-        slot,
-        email: opts?.email,
-        alias: opts?.alias,
+    return await this.coordinator.runExclusive(async (guard) => {
+      guard.assertActive();
+      await this.assertNoBlockingJournal(['claude', 'import', 'preset'], {
+        allowValidPendingForce: false,
+        context: 'Add Claude token',
+        targetProvider: 'claude',
       });
-      const saved = this.registry.upsertAccount(reg, built.account);
-      await this.vault.saveSecret('claude', saved.id, built.payloadSerialized);
-      return saved;
+      return await this.registry.mutate(async (reg) => {
+        const slot = this.registry.nextSlot(reg, 'claude');
+        const built = await this.claude.buildAccountFromToken(rawToken, {
+          slot,
+          email: opts?.email,
+          alias: opts?.alias,
+        });
+        const saved = this.registry.upsertAccount(reg, built.account);
+        await this.vault.saveSecret('claude', saved.id, built.payloadSerialized);
+        return saved;
+      });
     });
   }
 
@@ -922,16 +986,19 @@ export class AccountSwitchManager {
     query?: string,
     opts?: SwitchOptions & { strategy?: SwitchStrategy },
   ): Promise<SwitchResult> {
-    return this.switchAccountInternal(provider, query, opts);
+    return this.coordinator.runExclusive((guard) =>
+      this.switchAccountWithGuard(guard, provider, query, opts),
+    );
   }
 
-  private async switchAccountInternal(
+  private async switchAccountWithGuard(
+    guard: MutationGuard,
     provider: ProviderId,
     query?: string,
     opts?: SwitchOptions & { strategy?: SwitchStrategy },
-    internal?: { allowedPresetTxId?: string },
   ): Promise<SwitchResult> {
-    return withFileLock(path.join(this.home, `switch-${provider}.lock`), async () => {
+    guard.assertActive();
+    return withFileLock(path.join(getLocksDir(this.home), `switch-${provider}.lock`), async () => {
       await this.assertNoBlockingJournal([provider], {
         allowValidPendingForce: Boolean(opts?.force),
         context: `Switch (${provider})`,
@@ -939,7 +1006,7 @@ export class AccountSwitchManager {
       });
       await this.assertNoBlockingJournal(['import', 'preset'], {
         allowValidPendingForce: false,
-        allowedPresetTxId: internal?.allowedPresetTxId,
+        allowedPresetTxId: guard.allowedPresetTxId,
         context: `Switch (${provider})`,
         targetProvider: provider,
       });
@@ -1058,6 +1125,13 @@ export class AccountSwitchManager {
         : undefined;
       const fromAccountEmail = fromAccount?.email;
 
+      if (opts?.force) {
+        const superseded = await readValidatedTxJournal(this.home, provider);
+        if (superseded.status === 'valid') {
+          await clearTxJournalIfOwned(this.home, provider, superseded.journal.txId);
+        }
+      }
+
       const txJournal: SwitchProviderTxJournal = {
         schemaVersion: 1,
         txId: crypto.randomUUID(),
@@ -1068,14 +1142,14 @@ export class AccountSwitchManager {
         phase: 'prepared',
         startedAt: new Date().toISOString(),
       };
-      await writeTxJournal(this.home, txJournal);
+      await createTxJournalIfAbsent(this.home, txJournal);
 
       let enteredApplying = false;
       const markApplying = async () => {
         if (enteredApplying) return;
         enteredApplying = true;
         txJournal.phase = 'applying';
-        await writeTxJournal(this.home, txJournal);
+        await updateTxJournalIfOwned(this.home, provider, txJournal.txId, txJournal);
       };
 
       let result: SwitchResult;
@@ -1112,7 +1186,7 @@ export class AccountSwitchManager {
         if (!isCleanPreflight) {
           txJournal.phase = 'needs_recovery';
           txJournal.error = redactSecrets(err instanceof Error ? err.message : String(err));
-          await writeTxJournal(this.home, txJournal).catch(() => {});
+          await updateTxJournalIfOwned(this.home, provider, txJournal.txId, txJournal).catch(() => {});
         } else {
           await clearTxJournalIfOwned(this.home, provider, txJournal.txId).catch(() => {});
         }
@@ -1123,7 +1197,7 @@ export class AccountSwitchManager {
         if (provider === 'antigravity' && enteredApplying) {
           txJournal.phase = 'needs_recovery';
           txJournal.error = `Adapter returned switched=false (${result.reason ?? 'unknown'}) after live mutation started`;
-          await writeTxJournal(this.home, txJournal).catch(() => {});
+          await updateTxJournalIfOwned(this.home, provider, txJournal.txId, txJournal).catch(() => {});
           throw new AccswError(
             'state_conflict',
             `Switch aborted cleanly-check failed after mutation started (${result.reason ?? 'unknown'}).`,
@@ -1134,7 +1208,7 @@ export class AccountSwitchManager {
       }
 
       txJournal.phase = 'committing';
-      await writeTxJournal(this.home, txJournal);
+      await updateTxJournalIfOwned(this.home, provider, txJournal.txId, txJournal);
 
       try {
         if (repairedDriftReason) {
@@ -1150,7 +1224,7 @@ export class AccountSwitchManager {
       } catch (err) {
         txJournal.phase = 'needs_recovery';
         txJournal.error = redactSecrets(err instanceof Error ? err.message : String(err));
-        await writeTxJournal(this.home, txJournal).catch(() => {});
+        await updateTxJournalIfOwned(this.home, provider, txJournal.txId, txJournal).catch(() => {});
         throw err;
       }
 
@@ -1216,59 +1290,124 @@ export class AccountSwitchManager {
     provider?: ProviderId;
     dryRun?: boolean;
   }): Promise<AutoSwitchEvent[]> {
-    return await withFileLock(
-      path.join(getLocksDir(this.home), 'autoswitch-tick.lock'),
-      async () => {
-        const reg = await this.registry.load();
-        const targetProviders = opts?.provider ? [opts.provider] : ALL_PROVIDERS;
-        const autoState = await this.autoState.load();
-        const events: AutoSwitchEvent[] = [];
+    const reg = await this.registry.load();
+    const targetProviders = opts?.provider ? [opts.provider] : ALL_PROVIDERS;
+    const events: AutoSwitchEvent[] = [];
 
-        for (const pid of targetProviders) {
-          const [providerTx, importTx, presetTx] = await Promise.all([
-            readValidatedTxJournal(this.home, pid),
-            readValidatedTxJournal(this.home, 'import'),
-            readValidatedTxJournal(this.home, 'preset'),
-          ]);
-          const blockedReason =
-            providerTx.status !== 'absent'
-              ? providerTx.status === 'valid'
-                ? 'pending_recovery'
-                : `journal_${providerTx.status}`
-              : importTx.status !== 'absent' && this.journalTouchesProvider(importTx, pid)
-                ? importTx.status === 'valid'
-                  ? 'pending_import_recovery'
-                  : `import_journal_${importTx.status}`
-                : presetTx.status !== 'absent' && this.journalTouchesProvider(presetTx, pid)
-                  ? presetTx.status === 'valid'
-                    ? 'pending_preset_recovery'
-                    : `preset_journal_${presetTx.status}`
-                  : null;
-          if (blockedReason) {
-            events.push({
+    const computeBlockingReason = async (pid: ProviderId): Promise<string | null> => {
+      const [providerTx, importTx, presetTx] = await Promise.all([
+        readValidatedTxJournal(this.home, pid),
+        readValidatedTxJournal(this.home, 'import'),
+        readValidatedTxJournal(this.home, 'preset'),
+      ]);
+      return providerTx.status !== 'absent'
+        ? providerTx.status === 'valid'
+          ? 'pending_recovery'
+          : `journal_${providerTx.status}`
+        : importTx.status !== 'absent' && this.journalTouchesProvider(importTx, pid)
+          ? importTx.status === 'valid'
+            ? 'pending_import_recovery'
+            : `import_journal_${importTx.status}`
+          : presetTx.status !== 'absent' && this.journalTouchesProvider(presetTx, pid)
+            ? presetTx.status === 'valid'
+              ? 'pending_preset_recovery'
+              : `preset_journal_${presetTx.status}`
+            : null;
+    };
+
+    for (const pid of targetProviders) {
+      const blockedReason = await computeBlockingReason(pid);
+      if (blockedReason) {
+        events.push({
+          schemaVersion: 1,
+          provider: pid,
+          event: 'no-switch',
+          ts: new Date().toISOString(),
+          reason: blockedReason,
+        });
+        continue;
+      }
+
+      const ordered = this.registry.listAccounts(reg, pid);
+      if (ordered.length < 2) continue;
+
+      await this.refreshProviderUsage(pid, reg, { offline: reg.settings.offlineMode });
+
+      if (opts?.dryRun) {
+        const latestReg = await this.registry.load();
+        const autoState = await this.autoState.load();
+        const activeId = latestReg.providers[pid].activeAccountId;
+        const candidates = await Promise.all(
+          this.registry.listAccounts(latestReg, pid).map(async (account) => ({
+            account,
+            usage: await this.usageStore.getCached(pid, account.id),
+          })),
+        );
+        const decision = evaluateAutoSwitch(
+          pid,
+          candidates,
+          activeId,
+          latestReg.settings.autoswitch,
+          autoState.providers[pid],
+        );
+        if (decision.action === 'switch' && decision.target) {
+          events.push({
+            schemaVersion: 1,
+            provider: pid,
+            event: 'switch',
+            ts: new Date().toISOString(),
+            fromAccountId: activeId,
+            toAccountId: decision.target.id,
+            reason: decision.reason,
+            details: {
+              dryRun: true,
+              measuredWindow: decision.measuredWindow,
+              toLabel: accountDisplayLabel(decision.target),
+            },
+          });
+        } else if (decision.action === 'all-exhausted') {
+          events.push({
+            schemaVersion: 1,
+            provider: pid,
+            event: 'all-exhausted',
+            ts: new Date().toISOString(),
+            reason: decision.reason,
+          });
+        } else {
+          events.push({
+            schemaVersion: 1,
+            provider: pid,
+            event: 'no-switch',
+            ts: new Date().toISOString(),
+            reason: decision.reason,
+          });
+        }
+        continue;
+      }
+
+      const event = await this.coordinator.runExclusive(
+        async (guard): Promise<AutoSwitchEvent> => {
+          guard.assertActive();
+          const freshBlocked = await computeBlockingReason(pid);
+          if (freshBlocked) {
+            return {
               schemaVersion: 1,
               provider: pid,
               event: 'no-switch',
               ts: new Date().toISOString(),
-              reason: blockedReason,
-            });
-            continue;
+              reason: freshBlocked,
+            };
           }
 
-          const ordered = this.registry.listAccounts(reg, pid);
-          if (ordered.length < 2) continue;
-
-          await this.refreshProviderUsage(pid, reg, { offline: reg.settings.offlineMode });
           const latestReg = await this.registry.load();
+          const autoState = await this.autoState.load();
           const activeId = latestReg.providers[pid].activeAccountId;
-
           const candidates = await Promise.all(
             this.registry.listAccounts(latestReg, pid).map(async (account) => ({
               account,
               usage: await this.usageStore.getCached(pid, account.id),
             })),
           );
-
           const decision = evaluateAutoSwitch(
             pid,
             candidates,
@@ -1278,8 +1417,11 @@ export class AccountSwitchManager {
           );
 
           if (decision.action === 'switch' && decision.target) {
-            if (opts?.dryRun) {
-              events.push({
+            const switchRes = await this.switchAccount(pid, decision.target.id, {
+              restartDaemon: true,
+            });
+            if (switchRes.switched) {
+              return {
                 schemaVersion: 1,
                 provider: pid,
                 event: 'switch',
@@ -1288,70 +1430,52 @@ export class AccountSwitchManager {
                 toAccountId: decision.target.id,
                 reason: decision.reason,
                 details: {
-                  dryRun: true,
+                  dryRun: false,
                   measuredWindow: decision.measuredWindow,
                   toLabel: accountDisplayLabel(decision.target),
                 },
-              });
-            } else {
-              const switchRes = await this.switchAccount(pid, decision.target.id, {
-                restartDaemon: true,
-              });
-              if (switchRes.switched) {
-                events.push({
-                  schemaVersion: 1,
-                  provider: pid,
-                  event: 'switch',
-                  ts: new Date().toISOString(),
-                  fromAccountId: activeId,
-                  toAccountId: decision.target.id,
-                  reason: decision.reason,
-                  details: {
-                    dryRun: false,
-                    measuredWindow: decision.measuredWindow,
-                    toLabel: accountDisplayLabel(decision.target),
-                  },
-                });
-              } else {
-                events.push({
-                  schemaVersion: 1,
-                  provider: pid,
-                  event: 'no-switch',
-                  ts: new Date().toISOString(),
-                  fromAccountId: activeId,
-                  toAccountId: decision.target.id,
-                  reason: switchRes.reason ?? 'switch_deferred',
-                });
-              }
+              };
             }
-          } else if (decision.action === 'all-exhausted') {
-            events.push({
+            return {
+              schemaVersion: 1,
+              provider: pid,
+              event: 'no-switch',
+              ts: new Date().toISOString(),
+              fromAccountId: activeId,
+              toAccountId: decision.target.id,
+              reason: switchRes.reason ?? 'switch_deferred',
+            };
+          }
+          if (decision.action === 'all-exhausted') {
+            return {
               schemaVersion: 1,
               provider: pid,
               event: 'all-exhausted',
               ts: new Date().toISOString(),
               reason: decision.reason,
-            });
-          } else {
-            events.push({
-              schemaVersion: 1,
-              provider: pid,
-              event: 'no-switch',
-              ts: new Date().toISOString(),
-              reason: decision.reason,
-            });
+            };
           }
-        }
+          return {
+            schemaVersion: 1,
+            provider: pid,
+            event: 'no-switch',
+            ts: new Date().toISOString(),
+            reason: decision.reason,
+          };
+        },
+        { timeoutMs: 5_000 },
+      );
 
-        return events;
-      },
-      { timeoutMs: 5_000 },
-    );
+      events.push(event);
+    }
+
+    return events;
   }
 
   public async applyPreset(
     name: string,
     opts?: SwitchOptions & {
+      onBeforeLock?: () => Promise<void> | void;
       onStepComplete?: (info: {
         presetTxId: string;
         stepIndex: number;
@@ -1360,233 +1484,254 @@ export class AccountSwitchManager {
       }) => Promise<void> | void;
     },
   ): Promise<SwitchResult[]> {
-    const reg = await this.registry.load();
-    const preset = reg.presets.find((p) => p.name.toLowerCase() === name.trim().toLowerCase());
-    if (!preset) {
-      throw new AccswError('account_not_found', `Preset "${name}" not found`);
-    }
-
-    await this.assertNoBlockingJournal(['preset', 'import'], {
-      allowValidPendingForce: false,
-      context: `Preset "${preset.name}"`,
-    });
-
-    // Preflight: validate every provider target & stored secret and capture verified prior live state BEFORE mutating
-    const plan: Array<{
-      provider: ProviderId;
-      target: AccountRecord;
-      priorStatus: 'verified' | 'absent' | 'unknown';
-      priorAccountId?: string;
-    }> = [];
-    for (const pid of ALL_PROVIDERS) {
-      const query = preset.targets[pid];
-      if (!query) continue;
-      await this.assertNoBlockingJournal([pid], {
-        allowValidPendingForce: Boolean(opts?.force),
-        context: `Preset "${preset.name}" (${pid})`,
-        targetProvider: pid,
-      });
-      const targetAcc = this.registry.resolveAccount(reg, pid, query);
-      const secret = await this.vault.loadSecret(pid, targetAcc.id);
-      if (!secret) {
-        throw new AccswError(
-          'credential_not_found',
-          `Preset "${preset.name}" preflight failed: missing stored secret for ${pid} account ${accountDisplayLabel(targetAcc)}`,
-        );
+    await opts?.onBeforeLock?.();
+    return await this.coordinator.runExclusive(async (guard) => {
+      guard.assertActive();
+      const reg = await this.registry.load();
+      const preset = reg.presets.find((p) => p.name.toLowerCase() === name.trim().toLowerCase());
+      if (!preset) {
+        throw new AccswError('account_not_found', `Preset "${name}" not found`);
       }
 
-      const livePrior = await this.resolveLiveIdentityReadOnly(pid, reg);
-      let priorStatus: 'verified' | 'absent' | 'unknown' = 'unknown';
-      let priorAccountId: string | undefined;
-      if (livePrior.status === 'matched' && livePrior.assurance === 'verified') {
-        priorStatus = 'verified';
-        priorAccountId = livePrior.account.id;
-      } else if (livePrior.status === 'missing') {
-        priorStatus = 'absent';
-      }
-
-      plan.push({
-        provider: pid,
-        target: targetAcc,
-        priorStatus,
-        priorAccountId,
+      await this.assertNoBlockingJournal(['preset', 'import'], {
+        allowValidPendingForce: false,
+        context: `Preset "${preset.name}"`,
       });
-    }
 
-    const presetTx: PresetTxJournal = {
-      schemaVersion: 1,
-      txId: crypto.randomUUID(),
-      kind: 'preset',
-      provider: 'preset',
-      presetName: preset.name,
-      phase: 'applying',
-      startedAt: new Date().toISOString(),
-      steps: plan.map((step) => ({
-        provider: step.provider,
-        targetAccountId: step.target.id,
-        priorStatus: step.priorStatus,
-        ...(step.priorAccountId ? { priorAccountId: step.priorAccountId } : {}),
-        status: 'pending',
-      })),
-    };
-    await writeTxJournal(this.home, presetTx);
-
-    const results: SwitchResult[] = [];
-    const appliedSteps: Array<{
-      index: number;
-      provider: ProviderId;
-      targetId: string;
-      priorStatus: 'verified' | 'absent' | 'unknown';
-      priorAccountId?: string;
-    }> = [];
-
-    const runCompensation = async (failedProvider: ProviderId, reasonDetail: string, errCause?: unknown) => {
-      presetTx.phase = 'rolling_back';
-      presetTx.error = redactSecrets(reasonDetail);
-      await writeTxJournal(this.home, presetTx).catch(() => {});
-
-      const rollbackNotes: string[] = [];
-      let allVerified = true;
-
-      for (const prev of [...appliedSteps].reverse()) {
-        const stepEntry = presetTx.steps[prev.index]!;
-        if (prev.priorStatus !== 'verified' || !prev.priorAccountId) {
-          allVerified = false;
-          stepEntry.status = 'needs_recovery';
-          stepEntry.detail = `Prior live state was ${prev.priorStatus}; cannot auto-restore cleanly`;
-          rollbackNotes.push(`${prev.provider}: needs_recovery (prior state ${prev.priorStatus})`);
-          continue;
-        }
-
-        // Guard against overwriting an unrelated concurrent credential update
-        const currentReg = await this.registry.load();
-        const currentLive = await this.resolveLiveIdentityReadOnly(prev.provider, currentReg);
-        if (
-          currentLive.status === 'matched' &&
-          currentLive.account.id !== prev.targetId &&
-          currentLive.account.id !== prev.priorAccountId
-        ) {
-          allVerified = false;
-          stepEntry.status = 'needs_recovery';
-          stepEntry.detail = `Concurrent live credential update detected (${currentLive.account.id}); skipped rollback overwrite`;
-          rollbackNotes.push(`${prev.provider}: needs_recovery (concurrent live update)`);
-          continue;
-        }
-
-        try {
-          const rbRes = await this.switchAccountInternal(
-            prev.provider,
-            prev.priorAccountId,
-            {
-              ...opts,
-              force: true,
-            },
-            { allowedPresetTxId: presetTx.txId },
+      // Preflight: validate every provider target & stored secret and capture verified prior live state BEFORE mutating
+      const plan: Array<{
+        provider: ProviderId;
+        target: AccountRecord;
+        priorStatus: 'verified' | 'absent' | 'unknown';
+        priorAccountId?: string;
+      }> = [];
+      for (const pid of ALL_PROVIDERS) {
+        const query = preset.targets[pid];
+        if (!query) continue;
+        await this.assertNoBlockingJournal([pid], {
+          allowValidPendingForce: Boolean(opts?.force),
+          context: `Preset "${preset.name}" (${pid})`,
+          targetProvider: pid,
+        });
+        const targetAcc = this.registry.resolveAccount(reg, pid, query);
+        const secret = await this.vault.loadSecret(pid, targetAcc.id);
+        if (!secret) {
+          throw new AccswError(
+            'credential_not_found',
+            `Preset "${preset.name}" preflight failed: missing stored secret for ${pid} account ${accountDisplayLabel(targetAcc)}`,
           );
-          if (!rbRes.switched && rbRes.reason !== 'already_active') {
+        }
+
+        const livePrior = await this.resolveLiveIdentityReadOnly(pid, reg);
+        let priorStatus: 'verified' | 'absent' | 'unknown' = 'unknown';
+        let priorAccountId: string | undefined;
+        if (livePrior.status === 'matched' && livePrior.assurance === 'verified') {
+          priorStatus = 'verified';
+          priorAccountId = livePrior.account.id;
+        } else if (livePrior.status === 'missing') {
+          priorStatus = 'absent';
+        }
+
+        plan.push({
+          provider: pid,
+          target: targetAcc,
+          priorStatus,
+          priorAccountId,
+        });
+      }
+
+      const presetTx: PresetTxJournal = {
+        schemaVersion: 1,
+        txId: crypto.randomUUID(),
+        kind: 'preset',
+        provider: 'preset',
+        presetName: preset.name,
+        phase: 'applying',
+        startedAt: new Date().toISOString(),
+        steps: plan.map((step) => ({
+          provider: step.provider,
+          targetAccountId: step.target.id,
+          priorStatus: step.priorStatus,
+          ...(step.priorAccountId ? { priorAccountId: step.priorAccountId } : {}),
+          status: 'pending',
+        })),
+      };
+      await createTxJournalIfAbsent(this.home, presetTx);
+
+      const childGuard = guard.withPresetTx(presetTx.txId);
+      const results: SwitchResult[] = [];
+      const appliedSteps: Array<{
+        index: number;
+        provider: ProviderId;
+        targetId: string;
+        priorStatus: 'verified' | 'absent' | 'unknown';
+        priorAccountId?: string;
+      }> = [];
+
+      const runCompensation = async (failedProvider: ProviderId, reasonDetail: string, errCause?: unknown) => {
+        presetTx.phase = 'rolling_back';
+        presetTx.error = redactSecrets(reasonDetail);
+        await updateTxJournalIfOwned(this.home, 'preset', presetTx.txId, presetTx).catch(() => {});
+
+        const rollbackNotes: string[] = [];
+        let allVerified = true;
+
+        for (const prev of [...appliedSteps].reverse()) {
+          const stepEntry = presetTx.steps[prev.index]!;
+          if (prev.priorStatus !== 'verified' || !prev.priorAccountId) {
             allVerified = false;
             stepEntry.status = 'needs_recovery';
-            stepEntry.detail = `Compensation switch did not apply (${rbRes.reason ?? 'switched=false'})`;
-            rollbackNotes.push(
-              `${prev.provider}: rollback incomplete (${rbRes.reason ?? 'switched=false'}; needs_recovery)`,
-            );
+            stepEntry.detail = `Prior live state was ${prev.priorStatus}; cannot auto-restore cleanly`;
+            rollbackNotes.push(`${prev.provider}: needs_recovery (prior state ${prev.priorStatus})`);
             continue;
           }
-          const postRbReg = await this.registry.load();
-          const postRbLive = await this.resolveLiveIdentityReadOnly(prev.provider, postRbReg);
-          if (
-            postRbLive.status === 'matched' &&
-            postRbLive.assurance === 'verified' &&
-            postRbLive.account.id === prev.priorAccountId
-          ) {
-            stepEntry.status = 'rolled_back';
-            stepEntry.detail = `Verified restored ${prev.priorAccountId}`;
-            rollbackNotes.push(`${prev.provider}: rolled back (verified)`);
-          } else {
+
+          // Guard against overwriting an unrelated concurrent/external credential update
+          const currentReg = await this.registry.load();
+          const currentLive = await this.resolveLiveIdentityReadOnly(prev.provider, currentReg);
+          const safeToRollback =
+            currentLive.status === 'matched' &&
+            currentLive.assurance === 'verified' &&
+            (currentLive.account.id === prev.targetId || currentLive.account.id === prev.priorAccountId);
+          if (!safeToRollback) {
             allVerified = false;
+            const liveDesc =
+              currentLive.status === 'matched'
+                ? `${currentLive.account.id} (${currentLive.assurance})`
+                : currentLive.status;
             stepEntry.status = 'needs_recovery';
-            stepEntry.detail = `Live readback did not verify ${prev.priorAccountId} (${postRbLive.status})`;
-            rollbackNotes.push(
-              `${prev.provider}: rollback unverified (${postRbLive.status}; needs_recovery)`,
-            );
+            stepEntry.detail = `External or unverified live credential state detected (${liveDesc}); skipped rollback overwrite`;
+            rollbackNotes.push(`${prev.provider}: needs_recovery (external credential change)`);
+            continue;
           }
-        } catch (rbErr) {
-          allVerified = false;
-          const rbMsg = redactSecrets(rbErr instanceof Error ? rbErr.message : String(rbErr));
+
+          try {
+            const rbRes = await this.switchAccountWithGuard(
+              childGuard,
+              prev.provider,
+              prev.priorAccountId,
+              {
+                ...opts,
+                force: true,
+              },
+            );
+            if (!rbRes.switched && rbRes.reason !== 'already_active') {
+              allVerified = false;
+              stepEntry.status = 'needs_recovery';
+              stepEntry.detail = `Compensation switch did not apply (${rbRes.reason ?? 'switched=false'})`;
+              rollbackNotes.push(
+                `${prev.provider}: rollback incomplete (${rbRes.reason ?? 'switched=false'}; needs_recovery)`,
+              );
+              continue;
+            }
+            const postRbReg = await this.registry.load();
+            const postRbLive = await this.resolveLiveIdentityReadOnly(prev.provider, postRbReg);
+            if (
+              postRbLive.status === 'matched' &&
+              postRbLive.assurance === 'verified' &&
+              postRbLive.account.id === prev.priorAccountId
+            ) {
+              stepEntry.status = 'rolled_back';
+              stepEntry.detail = `Verified restored ${prev.priorAccountId}`;
+              rollbackNotes.push(`${prev.provider}: rolled back (verified)`);
+            } else {
+              allVerified = false;
+              stepEntry.status = 'needs_recovery';
+              stepEntry.detail = `Live readback did not verify ${prev.priorAccountId} (${postRbLive.status})`;
+              rollbackNotes.push(
+                `${prev.provider}: rollback unverified (${postRbLive.status}; needs_recovery)`,
+              );
+            }
+          } catch (rbErr) {
+            allVerified = false;
+            const rbMsg = redactSecrets(rbErr instanceof Error ? rbErr.message : String(rbErr));
+            stepEntry.status = 'needs_recovery';
+            stepEntry.detail = rbMsg;
+            rollbackNotes.push(`${prev.provider}: rollback failed (${rbMsg})`);
+          }
+        }
+
+        if (allVerified) {
+          await clearTxJournalIfOwned(this.home, 'preset', presetTx.txId).catch(() => {});
+        } else {
+          presetTx.phase = 'needs_recovery';
+          await updateTxJournalIfOwned(this.home, 'preset', presetTx.txId, presetTx).catch(() => {});
+        }
+
+        const rbSuffix =
+          rollbackNotes.length > 0 ? ` [rollback: ${rollbackNotes.join('; ')}]` : '';
+        throw new AccswError(
+          errCause instanceof AccswError ? errCause.code : 'state_conflict',
+          `Preset "${preset.name}" failed on ${failedProvider}: ${redactSecrets(reasonDetail)}${rbSuffix}`,
+          errCause ? { cause: errCause } : undefined,
+        );
+      };
+
+      for (let i = 0; i < plan.length; i += 1) {
+        guard.assertActive();
+        const step = plan[i]!;
+        const stepEntry = presetTx.steps[i]!;
+        let res: SwitchResult;
+        try {
+          res = await this.switchAccountWithGuard(childGuard, step.provider, step.target.id, opts);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          stepEntry.status = 'failed';
+          stepEntry.detail = redactSecrets(msg);
+          await updateTxJournalIfOwned(this.home, 'preset', presetTx.txId, presetTx).catch(() => {});
+          await runCompensation(step.provider, msg, err);
+          throw err;
+        }
+
+        const latestReg = await this.registry.load();
+        const postStepLive = await this.resolveLiveIdentityReadOnly(step.provider, latestReg);
+        const liveMatchesTarget =
+          postStepLive.status === 'matched' &&
+          postStepLive.assurance === 'verified' &&
+          postStepLive.account.id === step.target.id;
+
+        if (!res.switched) {
+          if (res.reason === 'already_active' && liveMatchesTarget) {
+            stepEntry.status = 'already_target_verified';
+            stepEntry.detail = `Verified live already active at ${step.target.id}`;
+            results.push(res);
+            await updateTxJournalIfOwned(this.home, 'preset', presetTx.txId, presetTx);
+            await opts?.onStepComplete?.({
+              presetTxId: presetTx.txId,
+              stepIndex: i,
+              provider: step.provider,
+              outcome: 'already_target_verified',
+            });
+            continue;
+          }
+          const reasonDetail =
+            res.reason === 'already_active'
+              ? `already_active returned by registry, but live verification reported ${postStepLive.status}`
+              : res.reason ?? 'switched=false';
+          stepEntry.status = 'deferred';
+          stepEntry.detail = reasonDetail;
+          await updateTxJournalIfOwned(this.home, 'preset', presetTx.txId, presetTx);
+          await runCompensation(step.provider, reasonDetail);
+        }
+
+        if (!liveMatchesTarget) {
+          const mismatchDetail = `Switch returned switched=true, but live verification did not confirm ${step.target.id} (${postStepLive.status})`;
           stepEntry.status = 'needs_recovery';
-          stepEntry.detail = rbMsg;
-          rollbackNotes.push(`${prev.provider}: rollback failed (${rbMsg})`);
-        }
-      }
-
-      if (allVerified) {
-        await clearTxJournalIfOwned(this.home, 'preset', presetTx.txId).catch(() => {});
-      } else {
-        presetTx.phase = 'needs_recovery';
-        await writeTxJournal(this.home, presetTx).catch(() => {});
-      }
-
-      const rbSuffix =
-        rollbackNotes.length > 0 ? ` [rollback: ${rollbackNotes.join('; ')}]` : '';
-      throw new AccswError(
-        errCause instanceof AccswError ? errCause.code : 'state_conflict',
-        `Preset "${preset.name}" failed on ${failedProvider}: ${redactSecrets(reasonDetail)}${rbSuffix}`,
-        errCause ? { cause: errCause } : undefined,
-      );
-    };
-
-    for (let i = 0; i < plan.length; i += 1) {
-      const step = plan[i]!;
-      const stepEntry = presetTx.steps[i]!;
-      let res: SwitchResult;
-      try {
-        res = await this.switchAccountInternal(step.provider, step.target.id, opts, {
-          allowedPresetTxId: presetTx.txId,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        stepEntry.status = 'failed';
-        stepEntry.detail = redactSecrets(msg);
-        await writeTxJournal(this.home, presetTx).catch(() => {});
-        await runCompensation(step.provider, msg, err);
-        throw err;
-      }
-
-      const latestReg = await this.registry.load();
-      const postStepLive = await this.resolveLiveIdentityReadOnly(step.provider, latestReg);
-      const liveMatchesTarget =
-        postStepLive.status === 'matched' &&
-        postStepLive.assurance === 'verified' &&
-        postStepLive.account.id === step.target.id;
-
-      if (!res.switched) {
-        if (res.reason === 'already_active' && liveMatchesTarget) {
-          stepEntry.status = 'already_target_verified';
-          stepEntry.detail = `Verified live already active at ${step.target.id}`;
-          results.push(res);
-          await writeTxJournal(this.home, presetTx);
-          await opts?.onStepComplete?.({
-            presetTxId: presetTx.txId,
-            stepIndex: i,
+          stepEntry.detail = mismatchDetail;
+          appliedSteps.push({
+            index: i,
             provider: step.provider,
-            outcome: 'already_target_verified',
+            targetId: step.target.id,
+            priorStatus: step.priorStatus,
+            priorAccountId: step.priorAccountId,
           });
-          continue;
+          await updateTxJournalIfOwned(this.home, 'preset', presetTx.txId, presetTx);
+          await runCompensation(step.provider, mismatchDetail);
         }
-        const reasonDetail =
-          res.reason === 'already_active'
-            ? `already_active returned by registry, but live verification reported ${postStepLive.status}`
-            : res.reason ?? 'switched=false';
-        stepEntry.status = 'deferred';
-        stepEntry.detail = reasonDetail;
-        await writeTxJournal(this.home, presetTx);
-        await runCompensation(step.provider, reasonDetail);
-      }
 
-      if (!liveMatchesTarget) {
-        const mismatchDetail = `Switch returned switched=true, but live verification did not confirm ${step.target.id} (${postStepLive.status})`;
-        stepEntry.status = 'needs_recovery';
-        stepEntry.detail = mismatchDetail;
+        stepEntry.status = 'applied_verified';
+        stepEntry.detail = `Switched and verified live at ${step.target.id}`;
+        results.push(res);
         appliedSteps.push({
           index: i,
           provider: step.provider,
@@ -1594,31 +1739,18 @@ export class AccountSwitchManager {
           priorStatus: step.priorStatus,
           priorAccountId: step.priorAccountId,
         });
-        await writeTxJournal(this.home, presetTx);
-        await runCompensation(step.provider, mismatchDetail);
+        await updateTxJournalIfOwned(this.home, 'preset', presetTx.txId, presetTx);
+        await opts?.onStepComplete?.({
+          presetTxId: presetTx.txId,
+          stepIndex: i,
+          provider: step.provider,
+          outcome: 'applied_verified',
+        });
       }
 
-      stepEntry.status = 'applied_verified';
-      stepEntry.detail = `Switched and verified live at ${step.target.id}`;
-      results.push(res);
-      appliedSteps.push({
-        index: i,
-        provider: step.provider,
-        targetId: step.target.id,
-        priorStatus: step.priorStatus,
-        priorAccountId: step.priorAccountId,
-      });
-      await writeTxJournal(this.home, presetTx);
-      await opts?.onStepComplete?.({
-        presetTxId: presetTx.txId,
-        stepIndex: i,
-        provider: step.provider,
-        outcome: 'applied_verified',
-      });
-    }
-
-    await clearTxJournalIfOwned(this.home, 'preset', presetTx.txId).catch(() => {});
-    return results;
+      await clearTxJournalIfOwned(this.home, 'preset', presetTx.txId).catch(() => {});
+      return results;
+    });
   }
 
   public async removeAccounts(
@@ -1626,34 +1758,42 @@ export class AccountSwitchManager {
     queries: string[],
     opts?: { all?: boolean },
   ): Promise<AccountRecord[]> {
-    return await this.registry.mutate(async (reg) => {
-      const targets = opts?.all
-        ? this.registry.listAccounts(reg, provider)
-        : queries.map((q) => this.registry.resolveAccount(reg, provider, q));
+    return await this.coordinator.runExclusive(async (guard) => {
+      guard.assertActive();
+      await this.assertNoBlockingJournal([provider, 'import', 'preset'], {
+        allowValidPendingForce: false,
+        context: `Remove accounts (${provider})`,
+        targetProvider: provider,
+      });
+      return await this.registry.mutate(async (reg) => {
+        const targets = opts?.all
+          ? this.registry.listAccounts(reg, provider)
+          : queries.map((q) => this.registry.resolveAccount(reg, provider, q));
 
-      const unique = Array.from(new Map(targets.map((a) => [a.id, a])).values());
-      const removedIds = new Set(unique.map((a) => a.id));
+        const unique = Array.from(new Map(targets.map((a) => [a.id, a])).values());
+        const removedIds = new Set(unique.map((a) => a.id));
 
-      for (const acc of unique) {
-        await this.vault.deleteSecret(provider, acc.id);
-      }
+        for (const acc of unique) {
+          await this.vault.deleteSecret(provider, acc.id);
+        }
 
-      reg.accounts = reg.accounts.filter(
-        (a) => !(a.provider === provider && removedIds.has(a.id)),
-      );
-      reg.dirMappings = reg.dirMappings.filter(
-        (m) => !(m.provider === provider && removedIds.has(m.accountId)),
-      );
+        reg.accounts = reg.accounts.filter(
+          (a) => !(a.provider === provider && removedIds.has(a.id)),
+        );
+        reg.dirMappings = reg.dirMappings.filter(
+          (m) => !(m.provider === provider && removedIds.has(m.accountId)),
+        );
 
-      const state = reg.providers[provider];
-      if (state.activeAccountId && removedIds.has(state.activeAccountId)) {
-        state.activeAccountId = undefined;
-      }
-      if (state.previousAccountId && removedIds.has(state.previousAccountId)) {
-        state.previousAccountId = undefined;
-      }
+        const state = reg.providers[provider];
+        if (state.activeAccountId && removedIds.has(state.activeAccountId)) {
+          state.activeAccountId = undefined;
+        }
+        if (state.previousAccountId && removedIds.has(state.previousAccountId)) {
+          state.previousAccountId = undefined;
+        }
 
-      return unique;
+        return unique;
+      });
     });
   }
 
@@ -1703,7 +1843,8 @@ export class AccountSwitchManager {
       accountId: string,
       action: 'restore' | 'delete',
     ) => Promise<void> | void;
-  }): Promise<{ imported: number; skipped: number }> {
+    onBeforeCleanup?: (info: { txId: string; step: 'before_image' | 'journal' }) => Promise<void> | void;
+  }): Promise<{ imported: number; skipped: number; warnings?: string[] }> {
     if (Buffer.byteLength(opts.rawContent, 'utf8') > MAX_IMPORT_BYTES) {
       throw new AccswError(
         'usage',
@@ -1798,10 +1939,14 @@ export class AccountSwitchManager {
       }
     }
 
-    return await this.commitImportPlan(planned, opts);
+    if (planned.length === 0) return { imported: 0, skipped: 0 };
+    return await this.coordinator.runExclusive((guard) =>
+      this.commitImportPlanWithGuard(guard, planned, opts),
+    );
   }
 
-  private async commitImportPlan(
+  private async commitImportPlanWithGuard(
+    guard: MutationGuard,
     planned: Array<{ account: AccountRecord; secret: string; preserveSlotOnUpdate: boolean }>,
     opts: {
       force?: boolean;
@@ -1814,179 +1959,244 @@ export class AccountSwitchManager {
         accountId: string,
         action: 'restore' | 'delete',
       ) => Promise<void> | void;
+      onBeforeCleanup?: (info: { txId: string; step: 'before_image' | 'journal' }) => Promise<void> | void;
     },
-  ): Promise<{ imported: number; skipped: number }> {
+  ): Promise<{ imported: number; skipped: number; warnings?: string[] }> {
+    guard.assertActive();
     if (planned.length === 0) return { imported: 0, skipped: 0 };
 
     const involvedProviders = [...new Set(planned.map((p) => p.account.provider))];
-    return await withFileLock(path.join(getLocksDir(this.home), 'import.lock'), async () => {
-      await this.assertNoBlockingJournal(['import', ...involvedProviders, 'preset'], {
-        allowValidPendingForce: false,
-        context: 'Import',
-      });
+    await this.assertNoBlockingJournal(['import', ...involvedProviders, 'preset'], {
+      allowValidPendingForce: false,
+      context: 'Import',
+    });
 
-      const reg = await this.registry.load();
-      let skipped = 0;
+    const reg = await this.registry.load();
+    let skipped = 0;
 
-      const ops: Array<{
-        account: AccountRecord;
-        secret: string;
-        priorAccountRecord: AccountRecord | null;
-        priorSecret: string | null;
-        preserveSlotOnUpdate: boolean;
-      }> = [];
-
-      for (const item of planned) {
-        const existing =
-          reg.accounts.find(
-            (a) => a.provider === item.account.provider && a.id === item.account.id,
-          ) ?? null;
-        if (existing && !opts.force) {
-          skipped += 1;
-          continue;
-        }
-        // Strict: loadSecret returns null ONLY on ENOENT; EACCES / EIO / corrupt decrypt aborts immediately
-        const priorSecret = await this.vault.loadSecret(item.account.provider, item.account.id);
-        ops.push({
-          account: item.account,
-          secret: item.secret,
-          priorAccountRecord: existing ? { ...existing } : null,
-          priorSecret,
-          preserveSlotOnUpdate: item.preserveSlotOnUpdate,
-        });
-      }
-
-      if (ops.length === 0) {
-        return { imported: 0, skipped };
-      }
-
-      const txId = crypto.randomUUID();
-      const beforeImageFile = getImportBeforeImageFilename(txId);
-      const beforeImagePath = getImportBeforeImagePath(this.home, txId);
-      const beforePayload: ImportBeforeImagePayload = {
-        schemaVersion: 1,
-        txId,
-        createdAt: new Date().toISOString(),
-        entries: ops.map((op) => ({
-          provider: op.account.provider,
-          accountId: op.account.id,
-          priorAccountRecord: op.priorAccountRecord,
-          priorSecret: op.priorSecret,
-          intendedAccountId: op.account.id,
-          intendedSecretHash: sha256Hex(op.secret),
-        })),
-      };
-
-      const sealedBefore = await this.vault.sealBuffer(
-        'import-before',
-        txId,
-        Buffer.from(JSON.stringify(beforePayload), 'utf8'),
+    // Simulate deterministic slot allocation across the batch so intendedAccountRecord matches post-commit state.
+    const usedSlotsByProvider = new Map<ProviderId, Set<number>>();
+    for (const pid of ALL_PROVIDERS) {
+      usedSlotsByProvider.set(
+        pid,
+        new Set(reg.accounts.filter((a) => a.provider === pid).map((a) => a.slot)),
       );
-      await atomicWriteFile(beforeImagePath, `${sealedBefore}\n`, 0o600);
+    }
 
-      const journal: ImportTxJournal = {
-        schemaVersion: 1,
-        txId,
-        kind: 'import',
-        provider: 'import',
-        phase: 'prepared',
-        startedAt: beforePayload.createdAt,
-        beforeImageFile,
-        affectedKeys: ops.map((op) => ({
-          provider: op.account.provider,
-          accountId: op.account.id,
-          hadPrior: op.priorSecret !== null,
-        })),
-      };
-      await writeTxJournal(this.home, journal);
-      await opts.onCheckpoint?.('prepared', { txId });
+    const ops: Array<{
+      intendedAccount: AccountRecord;
+      secret: string;
+      priorAccountRecord: AccountRecord | null;
+      priorSecret: string | null;
+      preserveSlotOnUpdate: boolean;
+    }> = [];
 
-      const writtenCountRef = { count: 0 };
-      let imported = 0;
+    for (const item of planned) {
+      const existing =
+        reg.accounts.find(
+          (a) => a.provider === item.account.provider && a.id === item.account.id,
+        ) ?? null;
+      if (existing && !opts.force) {
+        skipped += 1;
+        continue;
+      }
+      // Strict: loadSecret returns null ONLY on ENOENT; EACCES / EIO / corrupt decrypt aborts immediately.
+      const priorSecret = await this.vault.loadSecret(item.account.provider, item.account.id);
 
-      try {
-        journal.phase = 'writing_vault';
-        await writeTxJournal(this.home, journal);
+      let targetSlot: number;
+      if (existing) {
+        targetSlot = item.preserveSlotOnUpdate ? existing.slot : item.account.slot;
+      } else {
+        const used = usedSlotsByProvider.get(item.account.provider)!;
+        targetSlot = 1;
+        while (used.has(targetSlot)) targetSlot += 1;
+        used.add(targetSlot);
+      }
 
-        for (let i = 0; i < ops.length; i += 1) {
-          const op = ops[i]!;
-          await this.vault.saveSecret(op.account.provider, op.account.id, op.secret);
-          const readback = await this.vault.loadSecret(op.account.provider, op.account.id);
-          if (readback === null || sha256Hex(readback) !== sha256Hex(op.secret)) {
-            throw new AccswError(
-              'credential_write_failed',
-              `Vault readback verification failed for ${op.account.provider}:${op.account.id}`,
-            );
-          }
-          writtenCountRef.count = i + 1;
-          await opts.onCheckpoint?.('after_vault_write', {
-            txId,
-            index: i,
-            provider: op.account.provider,
-            accountId: op.account.id,
-          });
-        }
+      ops.push({
+        intendedAccount: { ...item.account, slot: targetSlot },
+        secret: item.secret,
+        priorAccountRecord: existing ? { ...existing } : null,
+        priorSecret,
+        preserveSlotOnUpdate: item.preserveSlotOnUpdate,
+      });
+    }
 
-        journal.phase = 'committing_registry';
-        await writeTxJournal(this.home, journal);
-        await opts.onCheckpoint?.('before_registry_commit', { txId });
+    if (ops.length === 0) {
+      return { imported: 0, skipped };
+    }
 
-        await this.registry.mutate((draft) => {
-          for (const op of ops) {
-            const existingDraft = draft.accounts.find(
-              (a) => a.provider === op.account.provider && a.id === op.account.id,
-            );
-            const slot = existingDraft
-              ? op.preserveSlotOnUpdate
-                ? existingDraft.slot
-                : op.account.slot
-              : this.registry.nextSlot(draft, op.account.provider);
-            this.registry.upsertAccount(draft, { ...op.account, slot });
-            imported += 1;
-          }
-        });
+    const txId = crypto.randomUUID();
+    const beforeImageFile = getImportBeforeImageFilename(txId);
+    const beforeImagePath = getImportBeforeImagePath(this.home, txId);
+    const beforePayload: ImportBeforeImagePayload = {
+      schemaVersion: 1,
+      txId,
+      createdAt: new Date().toISOString(),
+      entries: ops.map((op) => ({
+        provider: op.intendedAccount.provider,
+        accountId: op.intendedAccount.id,
+        priorAccountRecord: op.priorAccountRecord,
+        priorSecret: op.priorSecret,
+        intendedAccountId: op.intendedAccount.id,
+        intendedAccountRecord: op.intendedAccount,
+        intendedSecretHash: sha256Hex(op.secret),
+      })),
+    };
 
-        await opts.onCheckpoint?.('after_registry_commit', { txId });
+    const sealedBefore = await this.vault.sealBuffer(
+      'import-before',
+      txId,
+      Buffer.from(JSON.stringify(beforePayload), 'utf8'),
+    );
+    await atomicWriteFile(beforeImagePath, `${sealedBefore}\n`, 0o600);
 
-        const verifyOk = await this.verifyImportEntriesMatchPostCommit(beforePayload);
-        if (!verifyOk) {
+    const journal: ImportTxJournal = {
+      schemaVersion: 1,
+      txId,
+      kind: 'import',
+      provider: 'import',
+      phase: 'prepared',
+      startedAt: beforePayload.createdAt,
+      beforeImageFile,
+      affectedKeys: ops.map((op) => ({
+        provider: op.intendedAccount.provider,
+        accountId: op.intendedAccount.id,
+        hadPrior: op.priorSecret !== null,
+      })),
+    };
+    await createTxJournalIfAbsent(this.home, journal);
+    await opts.onCheckpoint?.('prepared', { txId });
+
+    // Track attempted writes BEFORE saveSecret so failed saves or readback errors never drop a modified entry from rollback.
+    let attemptedCount = 0;
+    let imported = 0;
+    let committedVerified = false;
+
+    try {
+      journal.phase = 'writing_vault';
+      await updateTxJournalIfOwned(this.home, 'import', txId, journal);
+
+      for (let i = 0; i < ops.length; i += 1) {
+        guard.assertActive();
+        const op = ops[i]!;
+        attemptedCount = i + 1;
+        await this.vault.saveSecret(op.intendedAccount.provider, op.intendedAccount.id, op.secret);
+        const readback = await this.vault.loadSecret(
+          op.intendedAccount.provider,
+          op.intendedAccount.id,
+        );
+        if (readback === null || sha256Hex(readback) !== sha256Hex(op.secret)) {
           throw new AccswError(
             'credential_write_failed',
-            'Import post-commit verification failed across registry and vault',
+            `Vault readback verification failed for ${op.intendedAccount.provider}:${op.intendedAccount.id}`,
           );
         }
-
-        await clearTxJournalIfOwned(this.home, 'import', txId);
-        await fsp.unlink(beforeImagePath).catch((err: NodeJS.ErrnoException) => {
-          if (err?.code !== 'ENOENT') throw err;
+        await opts.onCheckpoint?.('after_vault_write', {
+          txId,
+          index: i,
+          provider: op.intendedAccount.provider,
+          accountId: op.intendedAccount.id,
         });
+      }
 
-        return { imported, skipped };
-      } catch (err) {
-        const rbRes = await this.rollbackImportFromBeforeImage(
-          journal,
-          beforePayload,
-          writtenCountRef.count,
-          err,
-          opts.onRollbackWrite,
-        );
-        if (rbRes.verified) {
-          await clearTxJournalIfOwned(this.home, 'import', txId).catch(() => {});
-          await fsp.unlink(beforeImagePath).catch(() => {});
-          throw err;
+      journal.phase = 'committing_registry';
+      await updateTxJournalIfOwned(this.home, 'import', txId, journal);
+      await opts.onCheckpoint?.('before_registry_commit', { txId });
+
+      guard.assertActive();
+      await this.registry.mutate((draft) => {
+        for (const op of ops) {
+          const existingDraft = draft.accounts.find(
+            (a) => a.provider === op.intendedAccount.provider && a.id === op.intendedAccount.id,
+          );
+          const slot = existingDraft
+            ? op.preserveSlotOnUpdate
+              ? existingDraft.slot
+              : op.intendedAccount.slot
+            : op.intendedAccount.slot;
+          this.registry.upsertAccount(draft, { ...op.intendedAccount, slot });
+          imported += 1;
         }
-        journal.phase = 'needs_recovery';
-        journal.error = redactSecrets(
-          `Import rollback incomplete (${rbRes.failures.join('; ')}); cause: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        await writeTxJournal(this.home, journal).catch(() => {});
+      });
+
+      await opts.onCheckpoint?.('after_registry_commit', { txId });
+
+      const verifyOk = await this.verifyImportEntriesMatchPostCommit(beforePayload);
+      if (!verifyOk) {
         throw new AccswError(
           'credential_write_failed',
-          `Import failed and vault rollback was incomplete (${rbRes.failures.join('; ')}); cause: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
-          { cause: err },
+          'Import post-commit verification failed across registry and vault',
         );
       }
-    });
+
+      // Persist terminal verified decision BEFORE exiting rollback block so cleanup failures never reverse committed data.
+      journal.phase = 'committed_verified';
+      await updateTxJournalIfOwned(this.home, 'import', txId, journal);
+      committedVerified = true;
+    } catch (err) {
+      if (committedVerified) {
+        throw err;
+      }
+      const rollbackScopeCount = Math.max(attemptedCount, 0);
+      const rbRes = await this.rollbackImportFromBeforeImage(
+        journal,
+        beforePayload,
+        rollbackScopeCount,
+        err,
+        opts.onRollbackWrite,
+      );
+      if (rbRes.verified) {
+        await clearTxJournalIfOwned(this.home, 'import', txId).catch(() => {});
+        await fsp.unlink(beforeImagePath).catch(() => {});
+        throw err;
+      }
+      journal.phase = 'needs_recovery';
+      journal.error = redactSecrets(
+        `Import rollback incomplete (${rbRes.failures.join('; ')}); cause: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      await updateTxJournalIfOwned(this.home, 'import', txId, journal).catch(async () => {
+        await writeTxJournal(this.home, journal).catch(() => {});
+      });
+      throw new AccswError(
+        'credential_write_failed',
+        `Import failed and vault rollback was incomplete (${rbRes.failures.join('; ')}); cause: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
+        { cause: err },
+      );
+    }
+
+    // Cleanup boundary: already committed & verified; cleanup errors retain journal/before-image with warning instead of rolling back.
+    const cleanupWarnings: string[] = [];
+    try {
+      await opts.onBeforeCleanup?.({ txId, step: 'before_image' });
+      await fsp.unlink(beforeImagePath).catch((err: NodeJS.ErrnoException) => {
+        if (err?.code !== 'ENOENT') throw err;
+      });
+    } catch (clErr) {
+      cleanupWarnings.push(
+        `Import committed and verified, but removing before-image failed (${redactSecrets(clErr instanceof Error ? clErr.message : String(clErr))}). Run "accsw repair --apply" to finish cleanup.`,
+      );
+    }
+
+    try {
+      await opts.onBeforeCleanup?.({ txId, step: 'journal' });
+      const cleared = await clearTxJournalIfOwned(this.home, 'import', txId);
+      if (!cleared) {
+        cleanupWarnings.push(
+          `Import committed and verified, but journal ${txId} ownership check returned false during cleanup; run "accsw repair --apply" to finish cleanup.`,
+        );
+      }
+    } catch (clErr) {
+      cleanupWarnings.push(
+        `Import committed and verified, but clearing journal failed (${redactSecrets(clErr instanceof Error ? clErr.message : String(clErr))}). Run "accsw repair --apply" to finish cleanup.`,
+      );
+    }
+
+    return {
+      imported,
+      skipped,
+      ...(cleanupWarnings.length > 0 ? { warnings: cleanupWarnings } : {}),
+    };
   }
 
   private async verifyImportEntriesMatchPostCommit(
@@ -1998,7 +2208,15 @@ export class AccountSwitchManager {
         (a) => a.provider === entry.provider && a.id === entry.accountId,
       );
       if (!found) return false;
-      const secret = await this.vault.loadSecret(entry.provider, entry.accountId).catch(() => null);
+      if (entry.intendedAccountRecord && !accountsLogicallyEqual(found, entry.intendedAccountRecord)) {
+        return false;
+      }
+      let secret: string | null;
+      try {
+        secret = await this.vault.loadSecret(entry.provider, entry.accountId);
+      } catch {
+        return false;
+      }
       if (secret === null || sha256Hex(secret) !== entry.intendedSecretHash) {
         return false;
       }
@@ -2018,7 +2236,7 @@ export class AccountSwitchManager {
     ) => Promise<void> | void,
   ): Promise<{ verified: boolean; failures: string[] }> {
     journal.phase = 'rolling_back';
-    await writeTxJournal(this.home, journal).catch(() => {});
+    await updateTxJournalIfOwned(this.home, 'import', journal.txId, journal).catch(() => {});
 
     const failures: string[] = [];
     const subset = beforePayload.entries.slice(0, limitCount);
@@ -2059,6 +2277,20 @@ export class AccountSwitchManager {
           }
         }
       });
+
+      const postReg = await this.registry.load();
+      for (const entry of subset) {
+        const found = postReg.accounts.find(
+          (a) => a.provider === entry.provider && a.id === entry.accountId,
+        );
+        if (entry.priorAccountRecord) {
+          if (!found || !accountsLogicallyEqual(found, entry.priorAccountRecord)) {
+            failures.push(`registry (${entry.provider}:${entry.accountId} metadata restore mismatch)`);
+          }
+        } else if (found) {
+          failures.push(`registry (${entry.provider}:${entry.accountId} still present after rollback)`);
+        }
+      }
     } catch (regErr) {
       failures.push(
         `registry (${redactSecrets(regErr instanceof Error ? regErr.message : String(regErr))})`,
@@ -2153,11 +2385,26 @@ export class AccountSwitchManager {
   }
 
   public async migrateFromLegacy(source: MigrateSource, dryRun: boolean): Promise<MigrateReport> {
-    return runLegacyMigration({
-      source,
-      dryRun,
-      registryStore: this.registry,
-      vault: this.vault,
+    if (dryRun) {
+      return runLegacyMigration({
+        source,
+        dryRun: true,
+        registryStore: this.registry,
+        vault: this.vault,
+      });
+    }
+    return await this.coordinator.runExclusive(async (guard) => {
+      guard.assertActive();
+      await this.assertNoBlockingJournal([...ALL_PROVIDERS, 'import', 'preset'], {
+        allowValidPendingForce: false,
+        context: 'Legacy migration',
+      });
+      return runLegacyMigration({
+        source,
+        dryRun: false,
+        registryStore: this.registry,
+        vault: this.vault,
+      });
     });
   }
 
@@ -2176,130 +2423,102 @@ export class AccountSwitchManager {
     const dryRun = opts?.dryRun !== false;
     const migrateVault = opts?.migrateVault !== false;
     const reconcileTx = opts?.reconcileTx !== false;
-    const actions: RepairAction[] = [];
+    const providersToCheck: ProviderId[] = opts?.provider ? [opts.provider] : [...ALL_PROVIDERS];
 
+    if (dryRun) {
+      return await this.runRepairPreview(migrateVault, reconcileTx, providersToCheck, opts);
+    }
+
+    // Capture preview txIds OUTSIDE coordinator strictly to detect ownership drift during lock wait (A03/F02).
+    const previewTxIds = new Map<TxJournalScope, string>();
+    const scopesToPreview: TxJournalScope[] = opts?.provider
+      ? [...providersToCheck]
+      : [...providersToCheck, 'import', 'preset'];
+    if (reconcileTx) {
+      for (const scope of scopesToPreview) {
+        const res = await readValidatedTxJournal(this.home, scope);
+        if (res.status === 'valid') {
+          previewTxIds.set(scope, res.journal.txId);
+          await opts?.onBeforeReconcileLock?.(scope);
+        }
+      }
+    }
+
+    return await this.coordinator.runExclusive(async (guard) => {
+      guard.assertActive();
+      const actions: RepairAction[] = [];
+      const reg = await this.registry.load();
+      const accounts = opts?.provider
+        ? reg.accounts.filter((a) => a.provider === opts.provider)
+        : reg.accounts;
+
+      if (migrateVault) {
+        await this.runVaultAndDesktopMigrations(false, accounts, opts?.provider, actions);
+      }
+
+      if (reconcileTx) {
+        for (const pid of providersToCheck) {
+          const act = await this.reconcileProviderTxWithGuard(
+            guard,
+            pid,
+            previewTxIds.get(pid),
+            opts,
+          );
+          if (act) actions.push(act);
+        }
+
+        if (!opts?.provider) {
+          const importAction = await this.reconcileImportJournalWithGuard(
+            guard,
+            false,
+            previewTxIds.get('import'),
+            opts,
+          );
+          if (importAction) actions.push(importAction);
+
+          const presetAction = await this.reconcilePresetJournalWithGuard(
+            guard,
+            false,
+            previewTxIds.get('preset'),
+            opts,
+          );
+          if (presetAction) actions.push(presetAction);
+        }
+      }
+
+      const summary = {
+        planned: actions.filter((a) => a.status === 'planned').length,
+        applied: actions.filter((a) => a.status === 'applied').length,
+        skipped: actions.filter((a) => a.status === 'skipped').length,
+        failed: actions.filter((a) => a.status === 'failed').length,
+      };
+
+      return {
+        schemaVersion: 1,
+        dryRun: false,
+        actions,
+        summary,
+      };
+    });
+  }
+
+  private async runRepairPreview(
+    migrateVault: boolean,
+    reconcileTx: boolean,
+    providersToCheck: ProviderId[],
+    opts?: { provider?: ProviderId },
+  ): Promise<RepairReport> {
+    const actions: RepairAction[] = [];
     const reg = await this.registry.load();
     const accounts = opts?.provider
       ? reg.accounts.filter((a) => a.provider === opts.provider)
       : reg.accounts;
 
     if (migrateVault) {
-      // Detect any legacy v1 filename collisions within the same provider before migrating
-      const v1OwnerMap = new Map<string, string[]>();
-      for (const acc of accounts) {
-        const key = `${acc.provider}:${legacyVaultV1Filename(acc.id).toLowerCase()}`;
-        const list = v1OwnerMap.get(key) ?? [];
-        list.push(acc.id);
-        v1OwnerMap.set(key, list);
-      }
-
-      for (const acc of accounts) {
-        const v2Path = this.vault.snapshotPath(acc.provider, acc.id);
-        const v1Path = this.vault.legacySnapshotPath(acc.provider, acc.id);
-        if (v2Path === v1Path) continue;
-        if (fs.existsSync(v2Path) || !fs.existsSync(v1Path)) continue;
-
-        const key = `${acc.provider}:${legacyVaultV1Filename(acc.id).toLowerCase()}`;
-        const owners = v1OwnerMap.get(key) ?? [];
-        if (owners.length > 1) {
-          actions.push({
-            kind: 'migrate_vault_v1',
-            target: `${acc.provider}:${acc.id}`,
-            status: 'failed',
-            detail: `Legacy v1 vault filename collision across accounts (${owners.join(', ')}); re-authenticate affected accounts.`,
-          });
-          continue;
-        }
-
-        if (dryRun) {
-          actions.push({
-            kind: 'migrate_vault_v1',
-            target: `${acc.provider}:${acc.id}`,
-            status: 'planned',
-            detail: `Would encrypt ${accountDisplayLabel(acc)} from legacy v1 vault into v2 per-account AAD format and remove ${path.basename(v1Path)}.`,
-          });
-          continue;
-        }
-
-        try {
-          const original = await this.vault.loadSecret(acc.provider, acc.id);
-          if (original === null) {
-            actions.push({
-              kind: 'migrate_vault_v1',
-              target: `${acc.provider}:${acc.id}`,
-              status: 'failed',
-              detail: 'Legacy v1 vault file could not be read.',
-            });
-            continue;
-          }
-          await this.vault.saveSecret(acc.provider, acc.id, original);
-          const readBack = await this.vault.loadSecret(acc.provider, acc.id);
-          if (readBack !== original) {
-            throw new AccswError('vault_error', 'Post-migration vault readback mismatch');
-          }
-          const v1StillExists = fs.existsSync(v1Path);
-          actions.push({
-            kind: 'migrate_vault_v1',
-            target: `${acc.provider}:${acc.id}`,
-            status: v1StillExists ? 'failed' : 'applied',
-            detail: v1StillExists
-              ? `Migrated to v2, but could not remove legacy v1 file ${path.basename(v1Path)}.`
-              : `Migrated ${accountDisplayLabel(acc)} to v2 and verified readback.`,
-          });
-        } catch (err) {
-          actions.push({
-            kind: 'migrate_vault_v1',
-            target: `${acc.provider}:${acc.id}`,
-            status: 'failed',
-            detail: redactSecrets(err instanceof Error ? err.message : String(err)),
-          });
-        }
-      }
-
-      if (!opts?.provider || opts.provider === 'antigravity') {
-        const agySnapBase = path.join(getDesktopSnapshotsDir(this.home), 'antigravity');
-        const snapDirs = await fsp.readdir(agySnapBase, { withFileTypes: true }).catch(() => []);
-        for (const entry of snapDirs) {
-          if (!entry.isDirectory()) continue;
-          const snapState = inspectDesktopSnapshotState(this.home, entry.name);
-          if (snapState !== 'legacy_plaintext' && snapState !== 'mixed') continue;
-
-          if (dryRun) {
-            actions.push({
-              kind: 'migrate_desktop_snapshot',
-              target: `antigravity:${entry.name}`,
-              status: 'planned',
-              detail: `Would encrypt legacy plaintext Antigravity Desktop snapshot (${snapState}) into snapshot.enc.`,
-            });
-            continue;
-          }
-
-          try {
-            const res = await migrateLegacyDesktopSnapshot(this.home, entry.name, {
-              osSecurity: this.osSecurity,
-            });
-            actions.push({
-              kind: 'migrate_desktop_snapshot',
-              target: `antigravity:${entry.name}`,
-              status: res.cleanedPlaintext ? 'applied' : 'failed',
-              detail: res.cleanedPlaintext
-                ? 'Encrypted Desktop snapshot into snapshot.enc and removed legacy plaintext artifacts.'
-                : res.warnings.join(' '),
-            });
-          } catch (err) {
-            actions.push({
-              kind: 'migrate_desktop_snapshot',
-              target: `antigravity:${entry.name}`,
-              status: 'failed',
-              detail: redactSecrets(err instanceof Error ? err.message : String(err)),
-            });
-          }
-        }
-      }
+      await this.runVaultAndDesktopMigrations(true, accounts, opts?.provider, actions);
     }
 
     if (reconcileTx) {
-      const providersToCheck: ProviderId[] = opts?.provider ? [opts.provider] : [...ALL_PROVIDERS];
       const lockFiles = await fsp.readdir(getLocksDir(this.home)).catch(() => []);
       const hasDesktopBeforeImages = lockFiles.some((n) =>
         /^before-desktop-[a-f0-9]+\.enc$/i.test(n),
@@ -2365,178 +2584,30 @@ export class AccountSwitchManager {
           continue;
         }
 
-        if (dryRun) {
-          actions.push({
-            kind: 'reconcile_tx',
-            target: pid,
-            txId: previewTx.txId,
-            status: 'planned',
-            detail: `Verified live credential matches ${accountDisplayLabel(previewMatchedAccount)} (${previewLive.status === 'matched' ? previewLive.evidence : 'verified'}); apply would revalidate under lock and align activeAccountId to ${previewMatchedAccount.id} before clearing tx ${previewTx.txId}.`,
-          });
-          continue;
-        }
-
-        await opts?.onBeforeReconcileLock?.(pid);
-
-        try {
-          const lockedAction = await withFileLock(
-            path.join(this.home, `switch-${pid}.lock`),
-            async (): Promise<RepairAction> => {
-              const currentRes = await readValidatedTxJournal(this.home, pid);
-              if (currentRes.status === 'absent') {
-                return {
-                  kind: 'reconcile_tx',
-                  target: pid,
-                  txId: previewTx.txId,
-                  status: 'skipped',
-                  detail: `Transaction ${previewTx.txId} was already completed/cleared before lock acquisition.`,
-                };
-              }
-              if (currentRes.status !== 'valid') {
-                const detail =
-                  currentRes.status === 'unsupported_version'
-                    ? `Unsupported schemaVersion ${currentRes.schemaVersion}`
-                    : redactSecrets(currentRes.reason);
-                return {
-                  kind: 'reconcile_tx',
-                  target: pid,
-                  txId: previewTx.txId,
-                  status: 'failed',
-                  detail: `Transaction journal became ${currentRes.status} (${detail}); left untouched.`,
-                };
-              }
-
-              const currentTx = currentRes.journal as SwitchProviderTxJournal;
-              if (currentTx.txId !== previewTx.txId) {
-                return {
-                  kind: 'reconcile_tx',
-                  target: pid,
-                  txId: currentTx.txId,
-                  status: 'skipped',
-                  detail: `Pending journal ownership changed during lock wait (${previewTx.txId} -> ${currentTx.txId}); aborted to preserve newer transaction.`,
-                };
-              }
-
-              const currentLockFiles = await fsp.readdir(getLocksDir(this.home)).catch(() => []);
-              if (
-                pid === 'antigravity' &&
-                currentLockFiles.some((n) => /^before-desktop-[a-f0-9]+\.enc$/i.test(n))
-              ) {
-                return {
-                  kind: 'reconcile_tx',
-                  target: pid,
-                  txId: currentTx.txId,
-                  status: 'skipped',
-                  detail: `Encrypted Desktop before-image appeared before lock commit; preserved journal ${currentTx.txId}.`,
-                };
-              }
-
-              const freshReg = await this.registry.load();
-              const freshLive = await this.resolveLiveIdentityReadOnly(pid, freshReg);
-              const freshMatched =
-                freshLive.status === 'matched' &&
-                freshLive.assurance === 'verified' &&
-                (freshLive.account.id === currentTx.toAccountId ||
-                  freshLive.account.id === currentTx.fromAccountId)
-                  ? freshReg.accounts.find(
-                      (a) => a.provider === pid && a.id === freshLive.account.id,
-                    )
-                  : undefined;
-
-              if (!freshMatched) {
-                const liveDesc =
-                  freshLive.status === 'matched'
-                    ? `${freshLive.account.id} (${freshLive.assurance})`
-                    : 'reason' in freshLive
-                      ? `${freshLive.status}: ${freshLive.reason}`
-                      : freshLive.status;
-                const persistedTx: SwitchProviderTxJournal = {
-                  ...currentTx,
-                  phase: 'needs_recovery',
-                  error: redactSecrets(
-                    `Revalidation under lock failed (${liveDesc}); kept journal ${currentTx.txId} untouched.`,
-                  ),
-                };
-                await writeTxJournal(this.home, persistedTx).catch(() => {});
-                return {
-                  kind: 'reconcile_tx',
-                  target: pid,
-                  txId: currentTx.txId,
-                  status: 'skipped',
-                  detail: `Revalidation under lock failed (${liveDesc}); kept journal ${currentTx.txId} untouched.`,
-                };
-              }
-
-              await this.registry.mutate((draft) => {
-                const targetInDraft = draft.accounts.find(
-                  (a) => a.provider === pid && a.id === freshMatched.id,
-                );
-                if (!targetInDraft) {
-                  throw new AccswError(
-                    'account_not_found',
-                    `Target account ${freshMatched.id} was removed before commit`,
-                  );
-                }
-                this.registry.setActiveAccount(draft, pid, freshMatched.id);
-              });
-
-              // Verify post-commit readback before deleting the journal
-              const postReg = await this.registry.load();
-              const postLive = await this.resolveLiveIdentityReadOnly(pid, postReg);
-              if (
-                postReg.providers[pid].activeAccountId !== freshMatched.id ||
-                postLive.status !== 'matched' ||
-                postLive.assurance !== 'verified' ||
-                postLive.account.id !== freshMatched.id
-              ) {
-                return {
-                  kind: 'reconcile_tx',
-                  target: pid,
-                  txId: currentTx.txId,
-                  status: 'failed',
-                  detail: `Post-commit verification failed after aligning ${freshMatched.id}; preserved journal ${currentTx.txId}.`,
-                };
-              }
-
-              await opts?.onBeforeJournalCleanup?.(pid, currentTx.txId);
-
-              const cleared = await clearTxJournalIfOwned(this.home, pid, currentTx.txId);
-              if (!cleared) {
-                return {
-                  kind: 'reconcile_tx',
-                  target: pid,
-                  txId: currentTx.txId,
-                  status: 'failed',
-                  detail: `Journal ${currentTx.txId} ownership changed before cleanup; kept newer journal.`,
-                };
-              }
-
-              return {
-                kind: 'reconcile_tx',
-                target: pid,
-                txId: currentTx.txId,
-                status: 'applied',
-                detail: `Revalidated and reconciled active ${pid} account to ${accountDisplayLabel(freshMatched)} and cleared tx ${currentTx.txId}.`,
-              };
-            },
-          );
-          actions.push(lockedAction);
-        } catch (err) {
-          actions.push({
-            kind: 'reconcile_tx',
-            target: pid,
-            txId: previewTx.txId,
-            status: 'failed',
-            detail: redactSecrets(err instanceof Error ? err.message : String(err)),
-          });
-        }
+        actions.push({
+          kind: 'reconcile_tx',
+          target: pid,
+          txId: previewTx.txId,
+          status: 'planned',
+          detail: `Verified live credential matches ${accountDisplayLabel(previewMatchedAccount)} (${previewLive.status === 'matched' ? previewLive.evidence : 'verified'}); apply would revalidate under coordinator + lock and align activeAccountId to ${previewMatchedAccount.id} before clearing tx ${previewTx.txId}.`,
+        });
       }
 
       if (!opts?.provider) {
-        const importAction = await this.reconcileImportJournal(dryRun, opts);
+        const importAction = await this.reconcileImportJournalWithGuard(
+          null,
+          true,
+          undefined,
+          undefined,
+        );
         if (importAction) actions.push(importAction);
 
-        const presetAction = await this.reconcilePresetJournal(dryRun, opts);
+        const presetAction = await this.reconcilePresetJournalWithGuard(
+          null,
+          true,
+          undefined,
+          undefined,
+        );
         if (presetAction) actions.push(presetAction);
       }
     }
@@ -2550,205 +2621,568 @@ export class AccountSwitchManager {
 
     return {
       schemaVersion: 1,
-      dryRun,
+      dryRun: true,
       actions,
       summary,
     };
   }
 
-  private async reconcileImportJournal(
+  private async runVaultAndDesktopMigrations(
     dryRun: boolean,
+    accounts: AccountRecord[],
+    providerFilter: ProviderId | undefined,
+    actions: RepairAction[],
+  ): Promise<void> {
+    const v1OwnerMap = new Map<string, string[]>();
+    for (const acc of accounts) {
+      const key = `${acc.provider}:${legacyVaultV1Filename(acc.id).toLowerCase()}`;
+      const list = v1OwnerMap.get(key) ?? [];
+      list.push(acc.id);
+      v1OwnerMap.set(key, list);
+    }
+
+    for (const acc of accounts) {
+      const v2Path = this.vault.snapshotPath(acc.provider, acc.id);
+      const v1Path = this.vault.legacySnapshotPath(acc.provider, acc.id);
+      if (v2Path === v1Path) continue;
+      if (fs.existsSync(v2Path) || !fs.existsSync(v1Path)) continue;
+
+      const key = `${acc.provider}:${legacyVaultV1Filename(acc.id).toLowerCase()}`;
+      const owners = v1OwnerMap.get(key) ?? [];
+      if (owners.length > 1) {
+        actions.push({
+          kind: 'migrate_vault_v1',
+          target: `${acc.provider}:${acc.id}`,
+          status: 'failed',
+          detail: `Legacy v1 vault filename collision across accounts (${owners.join(', ')}); re-authenticate affected accounts.`,
+        });
+        continue;
+      }
+
+      if (dryRun) {
+        actions.push({
+          kind: 'migrate_vault_v1',
+          target: `${acc.provider}:${acc.id}`,
+          status: 'planned',
+          detail: `Would encrypt ${accountDisplayLabel(acc)} from legacy v1 vault into v2 per-account AAD format and remove ${path.basename(v1Path)}.`,
+        });
+        continue;
+      }
+
+      try {
+        const original = await this.vault.loadSecret(acc.provider, acc.id);
+        if (original === null) {
+          actions.push({
+            kind: 'migrate_vault_v1',
+            target: `${acc.provider}:${acc.id}`,
+            status: 'failed',
+            detail: 'Legacy v1 vault file could not be read.',
+          });
+          continue;
+        }
+        await this.vault.saveSecret(acc.provider, acc.id, original);
+        const readBack = await this.vault.loadSecret(acc.provider, acc.id);
+        if (readBack !== original) {
+          throw new AccswError('vault_error', 'Post-migration vault readback mismatch');
+        }
+        const v1StillExists = fs.existsSync(v1Path);
+        actions.push({
+          kind: 'migrate_vault_v1',
+          target: `${acc.provider}:${acc.id}`,
+          status: v1StillExists ? 'failed' : 'applied',
+          detail: v1StillExists
+            ? `Migrated to v2, but could not remove legacy v1 file ${path.basename(v1Path)}.`
+            : `Migrated ${accountDisplayLabel(acc)} to v2 and verified readback.`,
+        });
+      } catch (err) {
+        actions.push({
+          kind: 'migrate_vault_v1',
+          target: `${acc.provider}:${acc.id}`,
+          status: 'failed',
+          detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+        });
+      }
+    }
+
+    if (!providerFilter || providerFilter === 'antigravity') {
+      const agySnapBase = path.join(getDesktopSnapshotsDir(this.home), 'antigravity');
+      const snapDirs = await fsp.readdir(agySnapBase, { withFileTypes: true }).catch(() => []);
+      for (const entry of snapDirs) {
+        if (!entry.isDirectory()) continue;
+        const snapState = inspectDesktopSnapshotState(this.home, entry.name);
+        if (snapState !== 'legacy_plaintext' && snapState !== 'mixed') continue;
+
+        if (dryRun) {
+          actions.push({
+            kind: 'migrate_desktop_snapshot',
+            target: `antigravity:${entry.name}`,
+            status: 'planned',
+            detail: `Would encrypt legacy plaintext Antigravity Desktop snapshot (${snapState}) into snapshot.enc.`,
+          });
+          continue;
+        }
+
+        try {
+          const res = await migrateLegacyDesktopSnapshot(this.home, entry.name, {
+            osSecurity: this.osSecurity,
+          });
+          actions.push({
+            kind: 'migrate_desktop_snapshot',
+            target: `antigravity:${entry.name}`,
+            status: res.cleanedPlaintext ? 'applied' : 'failed',
+            detail: res.cleanedPlaintext
+              ? 'Encrypted Desktop snapshot into snapshot.enc and removed legacy plaintext artifacts.'
+              : res.warnings.join(' '),
+          });
+        } catch (err) {
+          actions.push({
+            kind: 'migrate_desktop_snapshot',
+            target: `antigravity:${entry.name}`,
+            status: 'failed',
+            detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+          });
+        }
+      }
+    }
+  }
+
+  private async reconcileProviderTxWithGuard(
+    guard: MutationGuard,
+    pid: ProviderId,
+    previewTxId: string | undefined,
     opts?: {
-      onBeforeReconcileLock?: (scope: TxJournalScope) => Promise<void> | void;
       onBeforeJournalCleanup?: (scope: TxJournalScope, txId: string) => Promise<void> | void;
     },
   ): Promise<RepairAction | null> {
-    const previewRes = await readValidatedTxJournal(this.home, 'import');
-    if (previewRes.status === 'absent') return null;
+    guard.assertActive();
+    const initialCheck = await readValidatedTxJournal(this.home, pid);
+    if (initialCheck.status === 'absent') return null;
 
-    if (previewRes.status !== 'valid') {
+    if (initialCheck.status !== 'valid') {
       const reason =
-        previewRes.status === 'unsupported_version'
-          ? `Unsupported schemaVersion ${previewRes.schemaVersion}`
-          : redactSecrets(previewRes.reason);
+        initialCheck.status === 'unsupported_version'
+          ? `Unsupported transaction journal schemaVersion ${initialCheck.schemaVersion} at ${initialCheck.path}`
+          : `${initialCheck.status} transaction journal at ${initialCheck.path}: ${redactSecrets(initialCheck.reason)}`;
       return {
-        kind: 'reconcile_import',
-        target: 'import',
+        kind: 'reconcile_tx',
+        target: pid,
         status: 'failed',
-        detail: `${previewRes.status} import journal at ${previewRes.path} (${reason}); left untouched.`,
+        detail: `${reason}. Leaving journal file untouched for manual inspection.`,
       };
     }
-
-    const previewTx = previewRes.journal as ImportTxJournal;
-    if (!previewTx.beforeImageFile) {
-      return {
-        kind: 'reconcile_import',
-        target: 'import',
-        txId: previewTx.txId,
-        status: 'skipped',
-        detail: `Import journal ${previewTx.txId} (${previewTx.phase}) has no encrypted before-image reference; inspect vault entries manually.`,
-      };
-    }
-
-    let previewBefore: ImportBeforeImagePayload | null;
-    try {
-      previewBefore = await this.readImportBeforeImage(previewTx);
-    } catch (err) {
-      return {
-        kind: 'reconcile_import',
-        target: 'import',
-        txId: previewTx.txId,
-        status: 'failed',
-        detail: `Failed to decrypt import before-image for ${previewTx.txId}: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
-      };
-    }
-    if (!previewBefore) return null;
-
-    const previewAlreadyCommitted =
-      previewTx.phase === 'committing_registry' &&
-      (await this.verifyImportEntriesMatchPostCommit(previewBefore));
-    if (dryRun) {
-      return {
-        kind: 'reconcile_import',
-        target: 'import',
-        txId: previewTx.txId,
-        status: 'planned',
-        detail: previewAlreadyCommitted
-          ? `Import ${previewTx.txId} post-commit registry & vault match intended state; would verify and clear journal + before-image.`
-          : `Interrupted import ${previewTx.txId} (${previewTx.phase}) would roll back ${previewBefore.entries.length} entry(s) from encrypted before-image and clear evidence.`,
-      };
-    }
-
-    await opts?.onBeforeReconcileLock?.('import');
 
     try {
-      return await withFileLock(path.join(getLocksDir(this.home), 'import.lock'), async () => {
-        const freshRes = await readValidatedTxJournal(this.home, 'import');
-        if (freshRes.status === 'absent') {
-          return {
-            kind: 'reconcile_import',
-            target: 'import',
-            txId: previewTx.txId,
-            status: 'skipped',
-            detail: `Import journal ${previewTx.txId} already cleared before lock acquisition.`,
-          };
-        }
-        if (freshRes.status !== 'valid') {
-          return {
-            kind: 'reconcile_import',
-            target: 'import',
-            txId: previewTx.txId,
-            status: 'failed',
-            detail: `Import journal became ${freshRes.status}; preserved untouched.`,
-          };
-        }
-
-        const freshTx = freshRes.journal as ImportTxJournal;
-        if (freshTx.txId !== previewTx.txId) {
-          return {
-            kind: 'reconcile_import',
-            target: 'import',
-            txId: freshTx.txId,
-            status: 'skipped',
-            detail: `Import journal ownership changed (${previewTx.txId} -> ${freshTx.txId}); aborted recovery.`,
-          };
-        }
-
-        const beforePayload = await this.readImportBeforeImage(freshTx);
-        if (!beforePayload) {
-          return {
-            kind: 'reconcile_import',
-            target: 'import',
-            txId: freshTx.txId,
-            status: 'failed',
-            detail: `Missing before-image for import ${freshTx.txId}.`,
-          };
-        }
-
-        const beforePath = resolveImportBeforeImagePath(this.home, freshTx.beforeImageFile!);
-        const committed =
-          freshTx.phase === 'committing_registry' &&
-          (await this.verifyImportEntriesMatchPostCommit(beforePayload));
-        if (committed) {
-          await opts?.onBeforeJournalCleanup?.('import', freshTx.txId);
-          const cleared = await clearTxJournalIfOwned(this.home, 'import', freshTx.txId);
-          if (!cleared) {
+      return await withFileLock(
+        path.join(getLocksDir(this.home), `switch-${pid}.lock`),
+        async (): Promise<RepairAction> => {
+          const currentRes = await readValidatedTxJournal(this.home, pid);
+          if (currentRes.status === 'absent') {
             return {
-              kind: 'reconcile_import',
-              target: 'import',
-              txId: freshTx.txId,
-              status: 'failed',
-              detail: `Import journal ${freshTx.txId} ownership changed before cleanup.`,
+              kind: 'reconcile_tx',
+              target: pid,
+              txId: previewTxId,
+              status: 'skipped',
+              detail: `Transaction ${previewTxId ?? 'unknown'} was already completed/cleared before lock acquisition.`,
             };
           }
-          await fsp.unlink(beforePath).catch((err: NodeJS.ErrnoException) => {
-            if (err?.code !== 'ENOENT') throw err;
+          if (currentRes.status !== 'valid') {
+            const detail =
+              currentRes.status === 'unsupported_version'
+                ? `Unsupported schemaVersion ${currentRes.schemaVersion}`
+                : redactSecrets(currentRes.reason);
+            return {
+              kind: 'reconcile_tx',
+              target: pid,
+              txId: previewTxId,
+              status: 'failed',
+              detail: `Transaction journal became ${currentRes.status} (${detail}); left untouched.`,
+            };
+          }
+
+          const currentTx = currentRes.journal as SwitchProviderTxJournal;
+          if (previewTxId && currentTx.txId !== previewTxId) {
+            return {
+              kind: 'reconcile_tx',
+              target: pid,
+              txId: currentTx.txId,
+              status: 'skipped',
+              detail: `Pending journal ownership changed during lock wait (${previewTxId} -> ${currentTx.txId}); aborted to preserve newer transaction.`,
+            };
+          }
+
+          const currentLockFiles = await fsp.readdir(getLocksDir(this.home)).catch(() => []);
+          if (
+            pid === 'antigravity' &&
+            currentLockFiles.some((n) => /^before-desktop-[a-f0-9]+\.enc$/i.test(n))
+          ) {
+            return {
+              kind: 'reconcile_tx',
+              target: pid,
+              txId: currentTx.txId,
+              status: 'skipped',
+              detail: `Preserved encrypted Antigravity Desktop before-image(s) present; keep journal ${currentTx.txId} untouched.`,
+            };
+          }
+
+          const freshReg = await this.registry.load();
+          const freshLive = await this.resolveLiveIdentityReadOnly(pid, freshReg);
+          const freshMatched =
+            freshLive.status === 'matched' &&
+            freshLive.assurance === 'verified' &&
+            (freshLive.account.id === currentTx.toAccountId ||
+              freshLive.account.id === currentTx.fromAccountId)
+              ? freshReg.accounts.find(
+                  (a) => a.provider === pid && a.id === freshLive.account.id,
+                )
+              : undefined;
+
+          if (!freshMatched) {
+            const liveDesc =
+              freshLive.status === 'matched'
+                ? `${freshLive.account.id} (${freshLive.assurance})`
+                : 'reason' in freshLive
+                  ? `${freshLive.status}: ${freshLive.reason}`
+                  : freshLive.status;
+            const persistedTx: SwitchProviderTxJournal = {
+              ...currentTx,
+              phase: 'needs_recovery',
+              error: redactSecrets(
+                `Revalidation under lock failed (${liveDesc}); kept journal ${currentTx.txId} untouched.`,
+              ),
+            };
+            await writeTxJournal(this.home, persistedTx).catch(() => {});
+            return {
+              kind: 'reconcile_tx',
+              target: pid,
+              txId: currentTx.txId,
+              status: 'skipped',
+              detail: `Revalidation under lock failed (${liveDesc}); kept journal ${currentTx.txId} untouched.`,
+            };
+          }
+
+          await this.registry.mutate((draft) => {
+            const targetInDraft = draft.accounts.find(
+              (a) => a.provider === pid && a.id === freshMatched.id,
+            );
+            if (!targetInDraft) {
+              throw new AccswError(
+                'account_not_found',
+                `Target account ${freshMatched.id} was removed before commit`,
+              );
+            }
+            this.registry.setActiveAccount(draft, pid, freshMatched.id);
           });
+
+          const postReg = await this.registry.load();
+          const postLive = await this.resolveLiveIdentityReadOnly(pid, postReg);
+          if (
+            postReg.providers[pid].activeAccountId !== freshMatched.id ||
+            postLive.status !== 'matched' ||
+            postLive.assurance !== 'verified' ||
+            postLive.account.id !== freshMatched.id
+          ) {
+            return {
+              kind: 'reconcile_tx',
+              target: pid,
+              txId: currentTx.txId,
+              status: 'failed',
+              detail: `Post-commit verification failed after aligning ${freshMatched.id}; preserved journal ${currentTx.txId}.`,
+            };
+          }
+
+          await opts?.onBeforeJournalCleanup?.(pid, currentTx.txId);
+
+          const cleared = await clearTxJournalIfOwned(this.home, pid, currentTx.txId);
+          if (!cleared) {
+            return {
+              kind: 'reconcile_tx',
+              target: pid,
+              txId: currentTx.txId,
+              status: 'failed',
+              detail: `Journal ${currentTx.txId} ownership changed before cleanup; kept newer journal.`,
+            };
+          }
+
           return {
-            kind: 'reconcile_import',
-            target: 'import',
-            txId: freshTx.txId,
+            kind: 'reconcile_tx',
+            target: pid,
+            txId: currentTx.txId,
             status: 'applied',
-            detail: `Verified committed import ${freshTx.txId} across vault and registry and cleaned up journal + before-image.`,
+            detail: `Revalidated and reconciled active ${pid} account to ${accountDisplayLabel(freshMatched)} and cleared tx ${currentTx.txId}.`,
           };
-        }
-
-        const rb = await this.rollbackImportFromBeforeImage(
-          freshTx,
-          beforePayload,
-          beforePayload.entries.length,
-          new Error('repair rollback'),
-        );
-        if (!rb.verified) {
-          freshTx.phase = 'needs_recovery';
-          freshTx.error = redactSecrets(`Import repair rollback incomplete: ${rb.failures.join('; ')}`);
-          await writeTxJournal(this.home, freshTx).catch(() => {});
-          return {
-            kind: 'reconcile_import',
-            target: 'import',
-            txId: freshTx.txId,
-            status: 'failed',
-            detail: `Import rollback incomplete (${rb.failures.join('; ')}); preserved before-image and journal ${freshTx.txId}.`,
-          };
-        }
-
-        await opts?.onBeforeJournalCleanup?.('import', freshTx.txId);
-        const cleared = await clearTxJournalIfOwned(this.home, 'import', freshTx.txId);
-        if (cleared) {
-          await fsp.unlink(beforePath).catch((err: NodeJS.ErrnoException) => {
-            if (err?.code !== 'ENOENT') throw err;
-          });
-        }
-        return {
-          kind: 'reconcile_import',
-          target: 'import',
-          txId: freshTx.txId,
-          status: cleared ? 'applied' : 'failed',
-          detail: cleared
-            ? `Rolled back interrupted import ${freshTx.txId} to verified before-state and cleared journal + before-image.`
-            : `Rolled back import ${freshTx.txId}, but journal ownership changed before cleanup.`,
-        };
-      });
+        },
+      );
     } catch (err) {
       return {
-        kind: 'reconcile_import',
-        target: 'import',
-        txId: previewTx.txId,
+        kind: 'reconcile_tx',
+        target: pid,
+        txId: previewTxId,
         status: 'failed',
         detail: redactSecrets(err instanceof Error ? err.message : String(err)),
       };
     }
   }
 
-  private async reconcilePresetJournal(
+  private async reconcileImportJournalWithGuard(
+    guard: MutationGuard | null,
     dryRun: boolean,
+    previewTxId: string | undefined,
     opts?: {
-      onBeforeReconcileLock?: (scope: TxJournalScope) => Promise<void> | void;
       onBeforeJournalCleanup?: (scope: TxJournalScope, txId: string) => Promise<void> | void;
     },
   ): Promise<RepairAction | null> {
+    if (!dryRun) {
+      guard?.assertActive();
+    }
+    const freshRes = await readValidatedTxJournal(this.home, 'import');
+    if (freshRes.status === 'absent') {
+      return previewTxId
+        ? {
+            kind: 'reconcile_import',
+            target: 'import',
+            txId: previewTxId,
+            status: 'skipped',
+            detail: `Import journal ${previewTxId} was already cleared before coordinator lock acquisition.`,
+          }
+        : null;
+    }
+
+    if (freshRes.status !== 'valid') {
+      const reason =
+        freshRes.status === 'unsupported_version'
+          ? `Unsupported schemaVersion ${freshRes.schemaVersion}`
+          : redactSecrets(freshRes.reason);
+      return {
+        kind: 'reconcile_import',
+        target: 'import',
+        status: 'failed',
+        detail: `${freshRes.status} import journal at ${freshRes.path} (${reason}); left untouched.`,
+      };
+    }
+
+    const tx = freshRes.journal as ImportTxJournal;
+    if (!dryRun && previewTxId && tx.txId !== previewTxId) {
+      return {
+        kind: 'reconcile_import',
+        target: 'import',
+        txId: tx.txId,
+        status: 'skipped',
+        detail: `Import journal ownership changed during lock wait (${previewTxId} -> ${tx.txId}); aborted recovery.`,
+      };
+    }
+
+    // Handle terminal committed_verified import even if before-image file was already deleted before crash (T12)
+    if (tx.phase === 'committed_verified') {
+      const beforePath = tx.beforeImageFile
+        ? resolveImportBeforeImagePath(this.home, tx.beforeImageFile)
+        : null;
+      const hasBeforeFile = beforePath
+        ? await fsp
+            .stat(beforePath)
+            .then(() => true)
+            .catch(() => false)
+        : false;
+
+      if (hasBeforeFile && beforePath) {
+        const beforePayload = await this.readImportBeforeImage(tx);
+        if (beforePayload) {
+          const verified = await this.verifyImportEntriesMatchPostCommit(beforePayload);
+          if (!verified) {
+            return {
+              kind: 'reconcile_import',
+              target: 'import',
+              txId: tx.txId,
+              status: 'failed',
+              detail: `Import ${tx.txId} is marked committed_verified, but state verification failed; kept evidence intact.`,
+            };
+          }
+        }
+      } else {
+        const currentReg = await this.registry.load();
+        for (const k of tx.affectedKeys) {
+          const inReg = currentReg.accounts.some(
+            (a) => a.provider === k.provider && a.id === k.accountId,
+          );
+          const sec = await this.vault.loadSecret(k.provider, k.accountId).catch(() => null);
+          if (!inReg || sec === null) {
+            return {
+              kind: 'reconcile_import',
+              target: 'import',
+              txId: tx.txId,
+              status: 'failed',
+              detail: `Import ${tx.txId} (committed_verified) missing committed key ${k.provider}:${k.accountId}; kept journal intact.`,
+            };
+          }
+        }
+      }
+
+      if (dryRun) {
+        return {
+          kind: 'reconcile_import',
+          target: 'import',
+          txId: tx.txId,
+          status: 'planned',
+          detail: `Import ${tx.txId} is committed_verified; apply would finish idempotent cleanup.`,
+        };
+      }
+
+      if (beforePath) {
+        await fsp.unlink(beforePath).catch((err: NodeJS.ErrnoException) => {
+          if (err?.code !== 'ENOENT') throw err;
+        });
+      }
+      await opts?.onBeforeJournalCleanup?.('import', tx.txId);
+      const cleared = await clearTxJournalIfOwned(this.home, 'import', tx.txId);
+      return {
+        kind: 'reconcile_import',
+        target: 'import',
+        txId: tx.txId,
+        status: cleared ? 'applied' : 'failed',
+        detail: cleared
+          ? `Finalized idempotent cleanup for committed_verified import ${tx.txId}.`
+          : `Import journal ${tx.txId} ownership changed before cleanup.`,
+      };
+    }
+
+    if (!tx.beforeImageFile) {
+      return {
+        kind: 'reconcile_import',
+        target: 'import',
+        txId: tx.txId,
+        status: 'skipped',
+        detail: `Import journal ${tx.txId} (${tx.phase}) has no encrypted before-image reference; inspect vault entries manually.`,
+      };
+    }
+
+    let beforePayload: ImportBeforeImagePayload | null;
+    try {
+      beforePayload = await this.readImportBeforeImage(tx);
+    } catch (err) {
+      return {
+        kind: 'reconcile_import',
+        target: 'import',
+        txId: tx.txId,
+        status: 'failed',
+        detail: `Failed to decrypt import before-image for ${tx.txId}: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
+      };
+    }
+    if (!beforePayload) return null;
+
+    const alreadyCommitted =
+      tx.phase === 'committing_registry' &&
+      (await this.verifyImportEntriesMatchPostCommit(beforePayload));
+
+    if (dryRun) {
+      return {
+        kind: 'reconcile_import',
+        target: 'import',
+        txId: tx.txId,
+        status: 'planned',
+        detail: alreadyCommitted
+          ? `Import ${tx.txId} post-commit registry & vault match intended state; would mark committed_verified and clear journal + before-image.`
+          : `Interrupted import ${tx.txId} (${tx.phase}) would roll back ${beforePayload.entries.length} entry(s) from encrypted before-image and clear evidence.`,
+      };
+    }
+
+    const beforePath = resolveImportBeforeImagePath(this.home, tx.beforeImageFile);
+    try {
+      if (alreadyCommitted) {
+        tx.phase = 'committed_verified';
+        await updateTxJournalIfOwned(this.home, 'import', tx.txId, tx);
+        await fsp.unlink(beforePath).catch((err: NodeJS.ErrnoException) => {
+          if (err?.code !== 'ENOENT') throw err;
+        });
+        await opts?.onBeforeJournalCleanup?.('import', tx.txId);
+        const cleared = await clearTxJournalIfOwned(this.home, 'import', tx.txId);
+        if (!cleared) {
+          return {
+            kind: 'reconcile_import',
+            target: 'import',
+            txId: tx.txId,
+            status: 'failed',
+            detail: `Import journal ${tx.txId} ownership changed before cleanup.`,
+          };
+        }
+        return {
+          kind: 'reconcile_import',
+          target: 'import',
+          txId: tx.txId,
+          status: 'applied',
+          detail: `Verified committed import ${tx.txId} across vault and registry and cleaned up journal + before-image.`,
+        };
+      }
+
+      const rb = await this.rollbackImportFromBeforeImage(
+        tx,
+        beforePayload,
+        beforePayload.entries.length,
+        new Error('repair rollback'),
+      );
+      if (!rb.verified) {
+        tx.phase = 'needs_recovery';
+        tx.error = redactSecrets(`Import repair rollback incomplete: ${rb.failures.join('; ')}`);
+        await updateTxJournalIfOwned(this.home, 'import', tx.txId, tx).catch(async () => {
+          await writeTxJournal(this.home, tx).catch(() => {});
+        });
+        return {
+          kind: 'reconcile_import',
+          target: 'import',
+          txId: tx.txId,
+          status: 'failed',
+          detail: `Import rollback incomplete (${rb.failures.join('; ')}); preserved before-image and journal ${tx.txId}.`,
+        };
+      }
+
+      await opts?.onBeforeJournalCleanup?.('import', tx.txId);
+      const cleared = await clearTxJournalIfOwned(this.home, 'import', tx.txId);
+      if (cleared) {
+        await fsp.unlink(beforePath).catch((err: NodeJS.ErrnoException) => {
+          if (err?.code !== 'ENOENT') throw err;
+        });
+      }
+      return {
+        kind: 'reconcile_import',
+        target: 'import',
+        txId: tx.txId,
+        status: cleared ? 'applied' : 'failed',
+        detail: cleared
+          ? `Rolled back interrupted import ${tx.txId} to verified before-state and cleared journal + before-image.`
+          : `Rolled back import ${tx.txId}, but journal ownership changed before cleanup.`,
+      };
+    } catch (err) {
+      return {
+        kind: 'reconcile_import',
+        target: 'import',
+        txId: tx.txId,
+        status: 'failed',
+        detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  }
+
+  private async reconcilePresetJournalWithGuard(
+    guard: MutationGuard | null,
+    dryRun: boolean,
+    previewTxId: string | undefined,
+    opts?: {
+      onBeforeJournalCleanup?: (scope: TxJournalScope, txId: string) => Promise<void> | void;
+    },
+  ): Promise<RepairAction | null> {
+    if (!dryRun) {
+      guard?.assertActive();
+    }
     const res = await readValidatedTxJournal(this.home, 'preset');
-    if (res.status === 'absent') return null;
+    if (res.status === 'absent') {
+      return previewTxId
+        ? {
+            kind: 'reconcile_preset',
+            target: 'preset',
+            txId: previewTxId,
+            status: 'skipped',
+            detail: `Preset journal ${previewTxId} was already cleared before coordinator lock acquisition.`,
+          }
+        : null;
+    }
 
     if (res.status !== 'valid') {
       const reason =
@@ -2764,9 +3198,18 @@ export class AccountSwitchManager {
     }
 
     const tx = res.journal as PresetTxJournal;
+    if (!dryRun && previewTxId && tx.txId !== previewTxId) {
+      return {
+        kind: 'reconcile_preset',
+        target: 'preset',
+        txId: tx.txId,
+        status: 'skipped',
+        detail: `Preset journal ownership changed during lock wait (${previewTxId} -> ${tx.txId}); aborted recovery.`,
+      };
+    }
+
     const reg = await this.registry.load();
 
-    // Check whether ALL steps actually match their verified targets or prior states
     let allAtTarget = true;
     for (const step of tx.steps) {
       const live = await this.resolveLiveIdentityReadOnly(step.provider, reg);
@@ -2813,7 +3256,9 @@ export class AccountSwitchManager {
       };
     }
 
-    await opts?.onBeforeReconcileLock?.('preset');
+    if (!guard) {
+      throw new AccswError('internal_error', 'reconcilePresetJournalWithGuard requires active coordinator guard');
+    }
 
     if (allAtTarget) {
       await opts?.onBeforeJournalCleanup?.('preset', tx.txId);
@@ -2839,14 +3284,33 @@ export class AccountSwitchManager {
       };
     }
 
+    const childGuard = guard.withPresetTx(tx.txId);
     const failures: string[] = [];
     for (const step of [...appliedReversibleSteps].reverse()) {
       try {
-        const rbRes = await this.switchAccountInternal(
+        const preRbReg = await this.registry.load();
+        const preRbLive = await this.resolveLiveIdentityReadOnly(step.provider, preRbReg);
+        const safeToRollback =
+          preRbLive.status === 'matched' &&
+          preRbLive.assurance === 'verified' &&
+          (preRbLive.account.id === step.targetAccountId ||
+            preRbLive.account.id === step.priorAccountId);
+        if (!safeToRollback) {
+          const liveDesc =
+            preRbLive.status === 'matched'
+              ? `${preRbLive.account.id} (${preRbLive.assurance})`
+              : preRbLive.status;
+          step.status = 'needs_recovery';
+          failures.push(
+            `${step.provider}: external or unverified live credential change detected (${liveDesc}); skipped rollback overwrite`,
+          );
+          continue;
+        }
+        const rbRes = await this.switchAccountWithGuard(
+          childGuard,
           step.provider,
           step.priorAccountId!,
           { force: true },
-          { allowedPresetTxId: tx.txId },
         );
         const afterReg = await this.registry.load();
         const afterLive = await this.resolveLiveIdentityReadOnly(step.provider, afterReg);
@@ -2870,7 +3334,9 @@ export class AccountSwitchManager {
     if (failures.length > 0) {
       tx.phase = 'needs_recovery';
       tx.error = redactSecrets(failures.join('; '));
-      await writeTxJournal(this.home, tx).catch(() => {});
+      await updateTxJournalIfOwned(this.home, 'preset', tx.txId, tx).catch(async () => {
+        await writeTxJournal(this.home, tx).catch(() => {});
+      });
       return {
         kind: 'reconcile_preset',
         target: 'preset',
@@ -2891,6 +3357,18 @@ export class AccountSwitchManager {
         ? `Reverted interrupted preset "${tx.presetName}" to verified prior states and cleared tx-preset journal.`
         : `Preset journal ${tx.txId} changed before cleanup.`,
     };
+  }
+
+  private async isProviderFreeOfPendingTx(provider: ProviderId): Promise<boolean> {
+    const [providerTx, importTx, presetTx] = await Promise.all([
+      readValidatedTxJournal(this.home, provider),
+      readValidatedTxJournal(this.home, 'import'),
+      readValidatedTxJournal(this.home, 'preset'),
+    ]);
+    if (providerTx.status !== 'absent') return false;
+    if (importTx.status !== 'absent' && this.journalTouchesProvider(importTx, provider)) return false;
+    if (presetTx.status !== 'absent' && this.journalTouchesProvider(presetTx, provider)) return false;
+    return true;
   }
 
   private journalTouchesProvider(res: JournalReadResult, provider: ProviderId): boolean {

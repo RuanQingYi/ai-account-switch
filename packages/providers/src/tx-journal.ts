@@ -5,6 +5,7 @@ import {
   AccswError,
   type ProviderId,
   atomicWriteFile,
+  ensurePrivateDir,
   getLocksDir,
   redactSecrets,
 } from '@accsw/core';
@@ -22,6 +23,7 @@ export type ImportTxPhase =
   | 'prepared'
   | 'writing_vault'
   | 'committing_registry'
+  | 'committed_verified'
   | 'rolling_back'
   | 'needs_recovery';
 export type PresetTxPhase = 'applying' | 'rolling_back' | 'needs_recovery';
@@ -140,6 +142,7 @@ const ImportTxV1Schema = z
       'prepared',
       'writing_vault',
       'committing_registry',
+      'committed_verified',
       'rolling_back',
       'needs_recovery',
     ]),
@@ -207,6 +210,7 @@ const ImportTxLegacyV0Schema = z
       'prepared',
       'writing_vault',
       'committing_registry',
+      'committed_verified',
       'rolling_back',
       'needs_recovery',
     ]),
@@ -466,6 +470,109 @@ export async function readValidatedTxJournal(
     path: txPath,
     journal: res.data,
   };
+}
+
+export function getJournalScope(journal: SwitchTxJournal): TxJournalScope {
+  if (journal.kind === 'import') return 'import';
+  if (journal.kind === 'preset') return 'preset';
+  return journal.provider;
+}
+
+function validateOutgoingJournal(journal: SwitchTxJournal): void {
+  const scope = getJournalScope(journal);
+  const res =
+    scope === 'import'
+      ? ImportTxV1Schema.safeParse(journal)
+      : scope === 'preset'
+        ? PresetTxV1Schema.safeParse(journal)
+        : SwitchProviderTxV1Schema.safeParse(journal);
+  if (!res.success) {
+    throw new AccswError(
+      'usage',
+      `Invalid transaction journal payload: ${summarizeZodIssues(res.error)}`,
+    );
+  }
+}
+
+export async function createTxJournalIfAbsent(
+  home: string,
+  journal: SwitchTxJournal,
+): Promise<string> {
+  validateOutgoingJournal(journal);
+  const scope = getJournalScope(journal);
+  const existing = await readValidatedTxJournal(home, scope);
+  if (existing.status !== 'absent') {
+    const detail =
+      existing.status === 'valid'
+        ? `active ${existing.journal.txId} (${existing.journal.phase})`
+        : existing.status;
+    throw new AccswError(
+      'state_conflict',
+      `Cannot create ${scope} transaction journal: existing journal state is ${detail}.`,
+    );
+  }
+
+  const txPath = existing.path;
+  await ensurePrivateDir(path.dirname(txPath));
+  const payload = `${JSON.stringify(journal, null, 2)}\n`;
+
+  try {
+    const fh = await fsp.open(txPath, 'wx', 0o600);
+    try {
+      await fh.writeFile(payload, 'utf8');
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      throw new AccswError(
+        'state_conflict',
+        `Cannot create ${scope} transaction journal: journal file already exists at ${txPath}.`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
+  return txPath;
+}
+
+export async function updateTxJournalIfOwned(
+  home: string,
+  scope: TxJournalScope,
+  expectedTxId: string,
+  nextJournal: SwitchTxJournal,
+): Promise<string> {
+  if (getJournalScope(nextJournal) !== scope) {
+    throw new AccswError(
+      'state_conflict',
+      `Refusing journal update: scope mismatch (${getJournalScope(nextJournal)} vs ${scope}).`,
+    );
+  }
+  if (nextJournal.txId !== expectedTxId) {
+    throw new AccswError(
+      'state_conflict',
+      `Refusing journal update: txId mismatch (${nextJournal.txId} vs ${expectedTxId}).`,
+    );
+  }
+  validateOutgoingJournal(nextJournal);
+
+  const current = await readValidatedTxJournal(home, scope);
+  if (current.status !== 'valid') {
+    throw new AccswError(
+      'state_conflict',
+      `Refusing ${scope} journal update: current journal status is ${current.status}.`,
+    );
+  }
+  if (current.journal.txId !== expectedTxId) {
+    throw new AccswError(
+      'state_conflict',
+      `Refusing ${scope} journal update: journal owned by ${current.journal.txId}, expected ${expectedTxId}.`,
+    );
+  }
+
+  await atomicWriteFile(current.path, `${JSON.stringify(nextJournal, null, 2)}\n`, 0o600);
+  return current.path;
 }
 
 export async function clearTxJournalIfOwned(

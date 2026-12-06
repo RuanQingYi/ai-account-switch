@@ -26,14 +26,14 @@ This document tracks the supported operating systems, OS credential backends, up
 
 ## 3. Transaction Recovery & Vault Migration Workflow
 
-`accsw` records non-secret transaction journals (`locks/tx-<provider>.json` and encrypted Desktop rollback blobs (`locks/before-desktop-*.enc`) around mutating operations:
+`accsw` records non-secret transaction journals (`locks/tx-<provider>.json`, `locks/tx-import.json`, `locks/tx-preset.json`) alongside encrypted import before-images (`locks/before-import-*.enc`) and Desktop rollback blobs (`locks/before-desktop-*.enc`) around mutating operations:
 
 1. **Inspect health (read-only):**
    ```bash
    accsw doctor
    accsw doctor --json
    ```
-   Reports any interrupted transactions (`category: recovery`), preserved Desktop rollback blobs, and unmigrated v1 vault files or plaintext Desktop snapshots (`id: vault-migration`).
+   Reports any interrupted transactions (`category: recovery`, including `committed_verified` imports awaiting cleanup), preserved Desktop/import rollback blobs, and unmigrated v1 vault files or plaintext Desktop snapshots (`id: vault-migration`).
 2. **Preview repairs (read-only default):**
    ```bash
    accsw repair --dry-run
@@ -45,4 +45,16 @@ This document tracks the supported operating systems, OS credential backends, up
    ```
    - Upgrades legacy v1 vault files to **v2 per-account AAD encryption** (`accsw-vault:v2:<provider>:<accountId>`) with post-write readback verification before unlinking legacy files. Quarantines legacy filename collisions instead of guessing an owner.
    - Encrypts legacy plaintext Antigravity Desktop snapshots into `snapshot.enc` with per-file SHA-256 verification.
-   - Reconciles pending `tx-*.json` journals safely against live client credentials without overwriting fresher upstream-refreshed tokens.
+   - Reconciles pending `tx-*.json` journals (`switch`, `import`, `preset`) safely under the global mutation coordinator, finalizing `committed_verified` cleanup idempotently and refusing to overwrite fresher upstream-refreshed or externally modified credentials.
+
+---
+
+## 4. Concurrency, OS-Backed Locking & Lock Hierarchy
+
+- **OS Kernel File Locks (`withFileLock`):** Internal `accsw` locks (`locks/mutation-coordinator.lock`, `locks/switch-*.lock`, `locks/claude-switch.lock`, `registry.json.lock`, vault key, backup, usage cache, and auto-switch state locks) use OS-enforced kernel locks via `koffi`:
+  - **Windows:** `CreateFileW` + non-blocking `LockFileEx` + `UnlockFileEx` + `CloseHandle` (error inspection via `GetLastError`).
+  - **Linux / macOS:** non-blocking `flock(LOCK_EX | LOCK_NB)` / `flock(LOCK_UN)`.
+  - **Fail-closed:** Lock acquisition refuses unsafe no-op fallbacks and raises `AccswError('lock_error')` if kernel bindings are unavailable. Deadlines use monotonic `process.hrtime.bigint()`.
+  - **Legacy upgrade safety:** Existing pre-`1.2.0` directory locks at internal `.lock` paths are inspected for live PIDs (`owner.json`) and never taken over while an owner process is still alive.
+- **Claude Interop Locks (`withDirectoryLock`):** Paths shared with upstream Claude Code `proper-lockfile` semantics (`.oauth_refresh.lock`, `<config_home>.lock`, `.claude.json.lock`) intentionally keep directory locking for external compatibility.
+- **Global Mutation Coordinator (`L1 -> L2 -> L3`):** Mutating CLI, Web API, and auto-switch entry points acquire `locks/mutation-coordinator.lock` (L1) before provider locks (L2) and store locks (L3), preventing cross-process race conditions and journal ownership conflicts. Official external provider apps/CLIs do not participate in L1; external credential modifications are detected before compensation so newer live tokens are preserved in `needs_recovery`.

@@ -176,12 +176,16 @@ export async function runDoctor(
             : '';
       const legacyNote =
         res.legacyVersion !== undefined ? ` [legacy v${res.legacyVersion}]` : '';
+      const detail =
+        tx.kind === 'import' && tx.phase === 'committed_verified'
+          ? `Import ${tx.txId} already committed and verified${targetNote}; run "accsw repair --apply" to finish cleanup.`
+          : `Interrupted ${scope} transaction (${tx.phase})${targetNote} started at ${tx.startedAt}${legacyNote}${safeErr ? ` (${safeErr})` : ''}. Run "accsw repair --dry-run" to inspect.`;
       checks.push({
         id: `recovery-tx-${scope}`,
         category: 'recovery',
         label: `Pending Transaction (${scope})`,
         status,
-        detail: `Interrupted ${scope} transaction (${tx.phase})${targetNote} started at ${tx.startedAt}${legacyNote}${safeErr ? ` (${safeErr})` : ''}. Run "accsw repair --dry-run" to inspect.`,
+        detail,
       });
       continue;
     }

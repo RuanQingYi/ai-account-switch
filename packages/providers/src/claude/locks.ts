@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { getAccswHome, withFileLock } from '@accsw/core';
+import { getAccswHome, withDirectoryLock, withFileLock } from '@accsw/core';
 import { getClaudeConfigHome, getClaudeGlobalConfigPath } from './paths.js';
 
 const CREDENTIALS_STALENESS_MS = 60_000;
@@ -21,11 +21,11 @@ export function getClaudeConfigLockDir(): string {
 }
 
 /**
- * Strict lock order matching realiti4/claude-swap:
- * 1. accsw-claude.lock
- * 2. <config_home>/.oauth_refresh.lock (stale 60s)
- * 3. <config_home>.lock (stale 60s)
- * 4. ~/.claude.json.lock (stale 10s, when includeConfigLock=true)
+ * Strict lock order matching claude-swap:
+ * 1. locks/claude-switch.lock (OS-backed kernel lock)
+ * 2. <config_home>/.oauth_refresh.lock (directory lock for official Claude CLI proper-lockfile compat, stale 60s)
+ * 3. <config_home>.lock (directory lock for official Claude CLI proper-lockfile compat, stale 60s)
+ * 4. ~/.claude.json.lock (directory lock, stale 10s, when includeConfigLock=true)
  */
 export async function withClaudeLocks<T>(
   fn: () => Promise<T>,
@@ -37,16 +37,16 @@ export async function withClaudeLocks<T>(
   return withFileLock(
     accswLock,
     async () =>
-      withFileLock(
+      withDirectoryLock(
         getClaudeOAuthRefreshLockDir(),
         async () =>
-          withFileLock(
+          withDirectoryLock(
             getClaudeLegacyCredentialsLockDir(),
             async () => {
               if (opts?.includeConfigLock === false) {
                 return fn();
               }
-              return withFileLock(getClaudeConfigLockDir(), fn, {
+              return withDirectoryLock(getClaudeConfigLockDir(), fn, {
                 timeoutMs,
                 stalenessMs: CONFIG_STALENESS_MS,
                 touchIntervalMs: 3000,
