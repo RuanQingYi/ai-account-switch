@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  ALL_PROVIDERS,
   type OsSecurityBackend,
   RegistryStore,
   getDesktopSnapshotsDir,
@@ -12,6 +13,11 @@ import {
   redactSecrets,
   vaultV2Filename,
 } from '@accsw/core';
+import {
+  IMPORT_BEFORE_IMAGE_FILE_PATTERN,
+  type TxJournalScope,
+  readValidatedTxJournal,
+} from '../tx-journal.js';
 import {
   getAgyDesktopConfigDir,
   inspectDesktopSnapshotState,
@@ -154,43 +160,68 @@ export async function runDoctor(
 
   // Pending switch/import transaction journals & preserved rollback before-images
   const locksDir = getLocksDir(home);
+  const canonicalScopes: TxJournalScope[] = [...ALL_PROVIDERS, 'import', 'preset'];
+  for (const scope of canonicalScopes) {
+    const res = await readValidatedTxJournal(home, scope);
+    if (res.status === 'absent') continue;
+    if (res.status === 'valid') {
+      const tx = res.journal;
+      const status: DoctorCheck['status'] = tx.phase === 'needs_recovery' ? 'error' : 'warn';
+      const safeErr = tx.error ? redactSecrets(tx.error) : '';
+      const targetNote =
+        tx.kind === 'switch' && tx.toAccountId
+          ? ` -> ${tx.toAccountId}`
+          : tx.kind === 'import' && tx.affectedKeys.length > 0
+            ? ` (${tx.affectedKeys.length} key(s))`
+            : '';
+      const legacyNote =
+        res.legacyVersion !== undefined ? ` [legacy v${res.legacyVersion}]` : '';
+      checks.push({
+        id: `recovery-tx-${scope}`,
+        category: 'recovery',
+        label: `Pending Transaction (${scope})`,
+        status,
+        detail: `Interrupted ${scope} transaction (${tx.phase})${targetNote} started at ${tx.startedAt}${legacyNote}${safeErr ? ` (${safeErr})` : ''}. Run "accsw repair --dry-run" to inspect.`,
+      });
+      continue;
+    }
+    const detail =
+      res.status === 'unsupported_version'
+        ? `Unsupported transaction journal schemaVersion ${res.schemaVersion} at ${res.path}. Upgrade accsw or inspect manually.`
+        : `${res.status === 'corrupt' ? 'Corrupt' : 'Unreadable'} transaction journal at ${res.path}: ${redactSecrets(res.reason)}. Manual inspection required before modifying ${scope}.`;
+    checks.push({
+      id: `recovery-tx-${scope}`,
+      category: 'recovery',
+      label: `Pending Transaction (${scope})`,
+      status: 'error',
+      detail,
+    });
+  }
+
   const lockEntries = await fsp.readdir(locksDir).catch(() => []);
   let preservedBeforeImages = 0;
+  let preservedImportBeforeImages = 0;
   for (const name of lockEntries) {
     if (/^before-desktop-[a-f0-9]+\.enc$/i.test(name)) {
       preservedBeforeImages += 1;
       continue;
     }
-    if (!/^tx-[a-z0-9_-]+\.json$/i.test(name)) continue;
-    const full = path.join(locksDir, name);
-    const raw = await fsp.readFile(full, 'utf8').catch(() => null);
-    let providerLabel = name.replace(/^tx-|\.json$/gi, '');
-    let status: DoctorCheck['status'] = 'warn';
-    let detail = `Interrupted transaction journal found at ${full}. Run "accsw repair --dry-run" to inspect.`;
-    if (raw) {
-      try {
-        const tx = JSON.parse(raw) as {
-          provider?: string;
-          toAccountId?: string;
-          phase?: string;
-          startedAt?: string;
-          error?: string;
-        };
-        if (tx.provider) providerLabel = tx.provider;
-        if (tx.phase === 'needs_recovery') status = 'error';
-        const safeErr = tx.error ? redactSecrets(tx.error) : '';
-        detail = `Interrupted ${providerLabel} transaction (${tx.phase ?? 'unknown'})${tx.toAccountId ? ` -> ${tx.toAccountId}` : ''} started at ${tx.startedAt ?? 'unknown'}${safeErr ? ` (${safeErr})` : ''}. Run "accsw repair --dry-run" to inspect.`;
-      } catch {
-        status = 'error';
+    if (IMPORT_BEFORE_IMAGE_FILE_PATTERN.test(name)) {
+      preservedImportBeforeImages += 1;
+      continue;
+    }
+    if (/^tx-.+\.json$/i.test(name)) {
+      const extraScope = name.replace(/^tx-|\.json$/gi, '');
+      if (!canonicalScopes.includes(extraScope as TxJournalScope)) {
+        checks.push({
+          id: `recovery-tx-${extraScope}`,
+          category: 'recovery',
+          label: `Pending Transaction (${extraScope})`,
+          status: 'error',
+          detail: `Unexpected transaction journal "${name}" found in ${locksDir}; inspect manually before clearing.`,
+        });
       }
     }
-    checks.push({
-      id: `recovery-tx-${providerLabel}`,
-      category: 'recovery',
-      label: `Pending Transaction (${providerLabel})`,
-      status,
-      detail,
-    });
   }
   if (preservedBeforeImages > 0) {
     checks.push({
@@ -199,6 +230,15 @@ export async function runDoctor(
       label: 'Preserved Desktop Rollback Before-Image',
       status: 'error',
       detail: `${preservedBeforeImages} encrypted Desktop rollback before-image blob(s) retained after an incomplete rollback; inspect ${locksDir} before retrying Desktop switches.`,
+    });
+  }
+  if (preservedImportBeforeImages > 0) {
+    checks.push({
+      id: 'recovery-import-before-image',
+      category: 'recovery',
+      label: 'Preserved Import Rollback Before-Image',
+      status: 'error',
+      detail: `${preservedImportBeforeImages} encrypted import before-image blob(s) found in ${locksDir}. Run "accsw repair --dry-run" to inspect recovery.`,
     });
   }
 
