@@ -4,6 +4,12 @@ All notable changes to `accsw` are documented in this file.
 
 The format follows Keep a Changelog conventions and semantic versioning.
 
+## [1.2.0-rc.2] — 2026-12-06
+
+### Fixed
+
+- **macOS External Credential Simulation in `T30` (`tests/providers/hardening-v4.test.ts`):** Synchronized external managed API key writes in `T30` with macOS Keychain storage (`Claude Code` service via `osSecurity`) alongside `~/.claude.json`, matching `readLiveClaudeCredentials` precedence on `darwin` so all 3 CI matrix runners (`ubuntu-latest`, `windows-latest`, `macos-latest`) pass the full 128-test verification suite.
+
 ## [1.2.0-rc.1] — 2026-12-06
 
 ### Release Candidate Highlights
