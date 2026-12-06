@@ -5,6 +5,7 @@ import {
   type AutoSwitchEvent,
   type ProviderId,
   normalizeProviderId,
+  redactSecrets,
 } from '@accsw/core';
 import type { AccountSwitchManager } from '@accsw/providers';
 import { Hono } from 'hono';
@@ -48,8 +49,8 @@ export function createApiRouter(
         body: {
           error: {
             code: err.code,
-            message: err.message,
-            hint: err.hint,
+            message: redactSecrets(err.message),
+            hint: err.hint ? redactSecrets(err.hint) : undefined,
             candidates: err.candidates,
           },
         },
@@ -60,7 +61,7 @@ export function createApiRouter(
       body: {
         error: {
           code: 'internal_error',
-          message: err instanceof Error ? err.message : String(err),
+          message: redactSecrets(err instanceof Error ? err.message : String(err)),
         },
       },
     };
@@ -144,8 +145,10 @@ export function createApiRouter(
         closeDesktop: body.closeDesktop,
         force: body.force,
       });
-      events.emit('broadcast', { type: 'switch', data: result });
-      events.emit('broadcast', { type: 'state_updated', ts: new Date().toISOString() });
+      if (result.switched) {
+        events.emit('broadcast', { type: 'switch', data: result });
+        events.emit('broadcast', { type: 'state_updated', ts: new Date().toISOString() });
+      }
       return c.json(result);
     } catch (err) {
       const res = handleError(err);
@@ -171,8 +174,10 @@ export function createApiRouter(
         target: body.target,
         relaunch: body.relaunch,
       });
-      events.emit('broadcast', { type: 'switch', data: result });
-      events.emit('broadcast', { type: 'state_updated', ts: new Date().toISOString() });
+      if (result.switched) {
+        events.emit('broadcast', { type: 'switch', data: result });
+        events.emit('broadcast', { type: 'state_updated', ts: new Date().toISOString() });
+      }
       return c.json(result);
     } catch (err) {
       const res = handleError(err);

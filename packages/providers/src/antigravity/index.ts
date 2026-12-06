@@ -13,7 +13,7 @@ import {
   accountDisplayLabel,
   atomicWriteFile,
   ensurePrivateDir,
-  getSessionsDir,
+  getAccountSessionDir,
 } from '@accsw/core';
 import type { CaptureOptions, ProviderAdapter, SwitchOptions, UsageFetchOptions } from '../index.js';
 import {
@@ -71,16 +71,21 @@ function sameAgyScope(
   );
 }
 
+export type IdentityAssurance = 'verified' | 'legacy_unverified';
+
 export function verifyAntigravityCredentialMatchesAccount(
   parsed: ParsedAgyCredential,
   account: AccountRecord,
-): { ok: true } | { ok: false; reason: string } {
+): { ok: true; assurance: IdentityAssurance } | { ok: false; reason: string } {
   if (parsed.authMethod !== account.authMethod) {
     return { ok: false, reason: 'auth_method_mismatch' };
   }
 
   const parsedProj = (parsed.projectId ?? '').trim();
   const accProj = (account.externalIds.projectId ?? '').trim();
+  if (accProj && !parsedProj) {
+    return { ok: false, reason: 'missing_project_id' };
+  }
   if (parsedProj && accProj && parsedProj !== accProj) {
     return { ok: false, reason: 'project_id_mismatch' };
   }
@@ -91,11 +96,11 @@ export function verifyAntigravityCredentialMatchesAccount(
     if (parsedSub !== accSub) {
       return { ok: false, reason: 'sub_mismatch' };
     }
-    return { ok: true };
+    return { ok: true, assurance: 'verified' };
   }
 
   if (parsed.accountId === account.id) {
-    return { ok: true };
+    return { ok: true, assurance: accSub && !parsedSub ? 'legacy_unverified' : 'legacy_unverified' };
   }
 
   if (
@@ -103,7 +108,7 @@ export function verifyAntigravityCredentialMatchesAccount(
     isRealAgyEmail(account.email) &&
     parsed.email!.trim().toLowerCase() === account.email.trim().toLowerCase()
   ) {
-    return { ok: true };
+    return { ok: true, assurance: 'legacy_unverified' };
   }
 
   return { ok: false, reason: 'identity_mismatch' };
@@ -438,6 +443,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       allKnownAccountIds?: string[];
       fromAccount?: AccountRecord;
       inspectDesktopPids?: () => Promise<{ pids: number[]; verified: boolean; error?: string }>;
+      onApplying?: () => Promise<void>;
       saveOutgoing?: (livePayloadSerialized: string, fingerprint: string | null) => Promise<void>;
     },
   ): Promise<SwitchResult> {
@@ -455,6 +461,11 @@ export class AntigravityAdapter implements ProviderAdapter {
         {
           hint: 'Re-authenticate this account with "accsw login agy" or remove and re-add it.',
         },
+      );
+    }
+    if (targetMatch.assurance === 'legacy_unverified' && target.externalIds.sub) {
+      warnings.push(
+        `Antigravity credential for ${target.email} lacks id_token subject; matched via email fallback (legacy_unverified).`,
       );
     }
 
@@ -506,6 +517,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     }
 
     if (targetMode !== 'desktop') {
+      await opts.onApplying?.();
       const writeRes = await writeLiveAgyCredential(
         this.osSecurity,
         parsedTarget.rawJson,
@@ -513,7 +525,7 @@ export class AntigravityAdapter implements ProviderAdapter {
       );
       warnings.push(...writeRes.warnings);
 
-      // Post-write readback verification
+      // Post-write readback verification (tolerates concurrent upstream refresh for the same verified identity)
       const verifiedLive = await readLiveAgyCredential(this.osSecurity).catch(() => null);
       if (!verifiedLive) {
         throw new AccswError(
@@ -524,7 +536,17 @@ export class AntigravityAdapter implements ProviderAdapter {
       const verifiedMatch = verifyAntigravityCredentialMatchesAccount(verifiedLive.parsed, target);
       const expectedToken = parsedTarget.tokenFile.token.access_token;
       const actualToken = verifiedLive.parsed.tokenFile.token.access_token;
-      if (!verifiedMatch.ok || (expectedToken && actualToken !== expectedToken)) {
+      const expectedExp = parsedTarget.tokenFile.token.expiry
+        ? Date.parse(parsedTarget.tokenFile.token.expiry)
+        : 0;
+      const actualExp = verifiedLive.parsed.tokenFile.token.expiry
+        ? Date.parse(verifiedLive.parsed.tokenFile.token.expiry)
+        : 0;
+      const tokenAcceptable =
+        !expectedToken ||
+        actualToken === expectedToken ||
+        (verifiedMatch.ok && verifiedMatch.assurance === 'verified' && actualExp >= expectedExp);
+      if (!verifiedMatch.ok || !tokenAcceptable) {
         throw new AccswError(
           'credential_write_failed',
           `Live Antigravity credential verification failed after write (${verifiedMatch.ok ? 'token_mismatch' : verifiedMatch.reason}).`,
@@ -578,6 +600,7 @@ export class AntigravityAdapter implements ProviderAdapter {
           }
         }
         if (canModifyDesktop) {
+          await opts.onApplying?.();
           await restoreAgyDesktopProfile({
             home: this.home,
             accountId: target.id,
@@ -707,8 +730,7 @@ export async function prepareAgySessionDir(opts: {
   realHome?: string;
   shareHistory?: boolean;
 }): Promise<string> {
-  const safeId = opts.accountId.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const sessionHome = path.join(getSessionsDir(opts.home), 'antigravity', safeId);
+  const sessionHome = getAccountSessionDir(opts.home, 'antigravity', opts.accountId);
   const geminiDir = path.join(sessionHome, '.gemini');
   const cliDir = path.join(geminiDir, 'antigravity-cli');
   await ensurePrivateDir(cliDir);

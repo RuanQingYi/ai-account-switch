@@ -146,8 +146,8 @@ export function createDefaultRegistry(): RegistryData {
       },
       claudeHeaderProbe: false,
       claudeFableProbe: false,
-      claudeShareHistory: true,
-      agyShareHistory: true,
+      claudeShareHistory: false,
+      agyShareHistory: false,
     },
   };
 }

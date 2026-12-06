@@ -6,7 +6,7 @@ import {
   type AccountRecord,
   atomicWriteFile,
   ensurePrivateDir,
-  getSessionsDir,
+  getAccountSessionDir,
 } from '@accsw/core';
 import {
   type ClaudeSlotPayload,
@@ -33,9 +33,9 @@ export async function prepareClaudeSessionDir(opts: {
   payload: ClaudeSlotPayload;
   shareHistory: boolean;
   liveCredentialsRaw: string | null;
+  sourceHome?: string;
 }): Promise<string> {
-  const safeId = opts.account.id.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const sessionDir = path.join(getSessionsDir(opts.home), 'claude', safeId);
+  const sessionDir = getAccountSessionDir(opts.home, 'claude', opts.account.id);
   await ensurePrivateDir(sessionDir);
 
   const mergedCreds = mergeSharedCredentialFields(
@@ -83,13 +83,19 @@ export async function prepareClaudeSessionDir(opts: {
   await atomicWriteFile(sessionGlobalPath, `${JSON.stringify(sessionGlobal, null, 2)}\n`, 0o600);
 
   // Share conversations via directory junction (Windows) or symlink (POSIX)
+  const sessionProjects = path.join(sessionDir, 'projects');
   if (opts.shareHistory) {
-    const defaultProjects = path.join(getDefaultClaudeConfigHome(), 'projects');
-    const sessionProjects = path.join(sessionDir, 'projects');
+    const defaultProjects = path.join(opts.sourceHome ?? getDefaultClaudeConfigHome(), 'projects');
     if (fs.existsSync(defaultProjects) && !fs.existsSync(sessionProjects)) {
       const linkType = process.platform === 'win32' ? 'junction' : 'dir';
       await fsp.symlink(defaultProjects, sessionProjects, linkType).catch(() => {});
     }
+  } else {
+    const st = await fsp.lstat(sessionProjects).catch(() => null);
+    if (st?.isSymbolicLink()) {
+      await fsp.unlink(sessionProjects);
+    }
+    await ensurePrivateDir(sessionProjects);
   }
 
   return sessionDir;

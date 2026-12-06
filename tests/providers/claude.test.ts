@@ -453,4 +453,66 @@ describe('ClaudeAdapter & Claude mechanics', () => {
     expect(row.usage?.plan).toBe('Team');
     expect(row.usage?.seatTier).toBe('Premium');
   });
+
+  it('SS-01 & SS-02: hashes Claude session dirs against ID collisions and safely unlinks junction when shareHistory=false', async () => {
+    const base = path.join(getAccswHome(), 'claude-r07-test');
+    const claudeDefaultHome = path.join(base, 'default-claude');
+    process.env.CLAUDE_CONFIG_DIR = claudeDefaultHome;
+    const realProjectFile = path.join(claudeDefaultHome, 'projects', 'keep-project.jsonl');
+    await fsp.mkdir(path.dirname(realProjectFile), { recursive: true });
+    await fsp.writeFile(realProjectFile, '{"kept":true}\n', 'utf8');
+
+    const accA = {
+      id: 'acct:1',
+      provider: 'claude' as const,
+      slot: 1,
+      email: 'a@example.com',
+      authMethod: 'api_key',
+      externalIds: {},
+      addedAt: '2026-12-01T00:00:00Z',
+    };
+    const accB = {
+      id: 'acct/1',
+      provider: 'claude' as const,
+      slot: 2,
+      email: 'b@example.com',
+      authMethod: 'api_key',
+      externalIds: {},
+      addedAt: '2026-12-01T00:00:00Z',
+    };
+
+    const dirA = await prepareClaudeSessionDir({
+      home: path.join(base, 'accsw'),
+      account: accA,
+      payload: { credentialsRaw: 'sk-ant-api03-1111111111' },
+      shareHistory: true,
+      liveCredentialsRaw: null,
+      sourceHome: claudeDefaultHome,
+    });
+    const dirB = await prepareClaudeSessionDir({
+      home: path.join(base, 'accsw'),
+      account: accB,
+      payload: { credentialsRaw: 'sk-ant-api03-2222222222' },
+      shareHistory: false,
+      liveCredentialsRaw: null,
+      sourceHome: claudeDefaultHome,
+    });
+
+    expect(dirA).not.toBe(dirB);
+    expect((await fsp.lstat(path.join(dirA, 'projects'))).isSymbolicLink()).toBe(true);
+
+    // Disable sharing on accA -> unlinks junction without touching realProjectFile
+    await prepareClaudeSessionDir({
+      home: path.join(base, 'accsw'),
+      account: accA,
+      payload: { credentialsRaw: 'sk-ant-api03-1111111111' },
+      shareHistory: false,
+      liveCredentialsRaw: null,
+      sourceHome: claudeDefaultHome,
+    });
+    const afterStat = await fsp.lstat(path.join(dirA, 'projects'));
+    expect(afterStat.isSymbolicLink()).toBe(false);
+    expect(afterStat.isDirectory()).toBe(true);
+    expect(await fsp.readFile(realProjectFile, 'utf8')).toBe('{"kept":true}\n');
+  });
 });

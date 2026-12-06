@@ -3,8 +3,20 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { type OsSecurityBackend, getLocksDir } from '@accsw/core';
-import { getAgyDesktopConfigDir, inspectRunningAgyDesktopPids } from '../antigravity/desktop.js';
+import {
+  type OsSecurityBackend,
+  RegistryStore,
+  getDesktopSnapshotsDir,
+  getLocksDir,
+  legacyVaultV1Filename,
+  redactSecrets,
+  vaultV2Filename,
+} from '@accsw/core';
+import {
+  getAgyDesktopConfigDir,
+  inspectDesktopSnapshotState,
+  inspectRunningAgyDesktopPids,
+} from '../antigravity/desktop.js';
 import {
   getAgyCliTokenFilePath,
   readLiveAgyCredential,
@@ -25,6 +37,7 @@ export interface DoctorCheck {
 }
 
 export interface DoctorReport {
+  schemaVersion: 1;
   timestamp: string;
   platform: string;
   osSecurityKind: string;
@@ -139,16 +152,21 @@ export async function runDoctor(
       : `No active credential at ${agyTokenPath}`,
   });
 
-  // Pending switch transaction journals (crash recovery check)
+  // Pending switch/import transaction journals & preserved rollback before-images
   const locksDir = getLocksDir(home);
   const lockEntries = await fsp.readdir(locksDir).catch(() => []);
+  let preservedBeforeImages = 0;
   for (const name of lockEntries) {
+    if (/^before-desktop-[a-f0-9]+\.enc$/i.test(name)) {
+      preservedBeforeImages += 1;
+      continue;
+    }
     if (!/^tx-[a-z0-9_-]+\.json$/i.test(name)) continue;
     const full = path.join(locksDir, name);
     const raw = await fsp.readFile(full, 'utf8').catch(() => null);
     let providerLabel = name.replace(/^tx-|\.json$/gi, '');
     let status: DoctorCheck['status'] = 'warn';
-    let detail = `Interrupted switch transaction journal found at ${full}. Run "accsw status" and re-run "accsw switch ${providerLabel} <account> --force" to reconcile.`;
+    let detail = `Interrupted transaction journal found at ${full}. Run "accsw repair --dry-run" to inspect.`;
     if (raw) {
       try {
         const tx = JSON.parse(raw) as {
@@ -160,7 +178,8 @@ export async function runDoctor(
         };
         if (tx.provider) providerLabel = tx.provider;
         if (tx.phase === 'needs_recovery') status = 'error';
-        detail = `Interrupted switch (${tx.phase ?? 'unknown'}) to ${tx.toAccountId ?? 'unknown'} started at ${tx.startedAt ?? 'unknown'}${tx.error ? ` (${tx.error})` : ''}. Re-run "accsw switch ${providerLabel} <account> --force" to recover.`;
+        const safeErr = tx.error ? redactSecrets(tx.error) : '';
+        detail = `Interrupted ${providerLabel} transaction (${tx.phase ?? 'unknown'})${tx.toAccountId ? ` -> ${tx.toAccountId}` : ''} started at ${tx.startedAt ?? 'unknown'}${safeErr ? ` (${safeErr})` : ''}. Run "accsw repair --dry-run" to inspect.`;
       } catch {
         status = 'error';
       }
@@ -168,11 +187,58 @@ export async function runDoctor(
     checks.push({
       id: `recovery-tx-${providerLabel}`,
       category: 'recovery',
-      label: `Pending Switch Transaction (${providerLabel})`,
+      label: `Pending Transaction (${providerLabel})`,
       status,
       detail,
     });
   }
+  if (preservedBeforeImages > 0) {
+    checks.push({
+      id: 'recovery-desktop-before-image',
+      category: 'recovery',
+      label: 'Preserved Desktop Rollback Before-Image',
+      status: 'error',
+      detail: `${preservedBeforeImages} encrypted Desktop rollback before-image blob(s) retained after an incomplete rollback; inspect ${locksDir} before retrying Desktop switches.`,
+    });
+  }
+
+  // Legacy vault v1 & plaintext Desktop snapshot inventory (read-only)
+  let legacyVaultV1Count = 0;
+  let legacyPlaintextSnapshots = 0;
+  const regStore = new RegistryStore(home);
+  const reg = await regStore.load().catch(() => null);
+  if (reg) {
+    for (const acc of reg.accounts) {
+      const v2Name = vaultV2Filename(acc.provider, acc.id);
+      const v1Name = legacyVaultV1Filename(acc.id);
+      if (v2Name !== v1Name) {
+        const v2Path = path.join(home, 'vault', acc.provider, v2Name);
+        const v1Path = path.join(home, 'vault', acc.provider, v1Name);
+        if (!fs.existsSync(v2Path) && fs.existsSync(v1Path)) {
+          legacyVaultV1Count += 1;
+        }
+      }
+    }
+  }
+  const agySnapBase = path.join(getDesktopSnapshotsDir(home), 'antigravity');
+  const agySnapDirs = await fsp.readdir(agySnapBase, { withFileTypes: true }).catch(() => []);
+  for (const entry of agySnapDirs) {
+    if (!entry.isDirectory()) continue;
+    const state = inspectDesktopSnapshotState(home, entry.name);
+    if (state === 'legacy_plaintext' || state === 'mixed') {
+      legacyPlaintextSnapshots += 1;
+    }
+  }
+  checks.push({
+    id: 'vault-migration',
+    category: 'security',
+    label: 'Vault & Snapshot Format',
+    status: legacyVaultV1Count > 0 || legacyPlaintextSnapshots > 0 ? 'warn' : 'ok',
+    detail:
+      legacyVaultV1Count > 0 || legacyPlaintextSnapshots > 0
+        ? `Legacy unmigrated artifacts: ${legacyVaultV1Count} v1 vault file(s), ${legacyPlaintextSnapshots} plaintext/mixed Desktop snapshot(s). Run "accsw repair --dry-run" then "accsw repair --apply" to upgrade cleanly.`
+        : 'All stored vault entries and Desktop snapshots use v2 per-account AAD encryption',
+  });
 
   // System proxy probe
   const proxy = await osSecurity.getSystemProxy('https://chatgpt.com').catch(() => null);
@@ -185,6 +251,7 @@ export async function runDoctor(
   });
 
   return {
+    schemaVersion: 1,
     timestamp: new Date().toISOString(),
     platform: `${process.platform}/${process.arch}`,
     osSecurityKind: osSecurity.kind,

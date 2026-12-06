@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -26,18 +27,29 @@ import {
   createOsSecurityBackend,
   evaluateAutoSwitch,
   getAccswHome,
+  getDesktopSnapshotsDir,
   getLocksDir,
+  legacyVaultV1Filename,
+  redactSecrets,
   selectManualSwitchTarget,
   withFileLock,
 } from '@accsw/core';
 import { z } from 'zod';
 import {
+  inspectDesktopSnapshotState,
+  migrateLegacyDesktopSnapshot,
+} from './antigravity/desktop.js';
+import {
   AntigravityAdapter,
   findMatchingAntigravityAccount,
   verifyAntigravityCredentialMatchesAccount,
 } from './antigravity/index.js';
-import { parseAgyCredential } from './antigravity/storage.js';
-import { extractClaudeOAuthData, looksLikeClaudeApiKey } from './claude/credentials.js';
+import { parseAgyCredential, readLiveAgyCredential } from './antigravity/storage.js';
+import {
+  extractClaudeOAuthData,
+  looksLikeClaudeApiKey,
+  readLiveClaudeCredentials,
+} from './claude/credentials.js';
 import { ClaudeAdapter } from './claude/index.js';
 import {
   codexAccountIdFromRecordKey,
@@ -98,19 +110,62 @@ export interface SystemStateSnapshot {
 
 export interface SwitchTxJournal {
   txId: string;
-  provider: ProviderId;
+  provider: ProviderId | 'import';
   fromAccountId?: string;
-  toAccountId: string;
-  phase: 'prepared' | 'live_written' | 'needs_recovery';
+  toAccountId?: string;
+  phase: 'prepared' | 'applying' | 'committing' | 'needs_recovery';
   startedAt: string;
   error?: string;
 }
 
-export function getSwitchTxJournalPath(home: string, provider: ProviderId): string {
+export function getSwitchTxJournalPath(home: string, provider: ProviderId | 'import'): string {
   return path.join(getLocksDir(home), `tx-${provider}.json`);
 }
 
+export async function readPendingTxJournal(
+  home: string,
+  provider: ProviderId | 'import',
+): Promise<SwitchTxJournal | null> {
+  const txPath = getSwitchTxJournalPath(home, provider);
+  const raw = await fsp.readFile(txPath, 'utf8').catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (raw === null) return null;
+  try {
+    return JSON.parse(raw) as SwitchTxJournal;
+  } catch {
+    return {
+      txId: 'corrupt',
+      provider,
+      phase: 'needs_recovery',
+      startedAt: new Date(0).toISOString(),
+      error: 'Corrupt transaction journal JSON',
+    };
+  }
+}
+
+export interface RepairAction {
+  kind: 'migrate_vault_v1' | 'migrate_desktop_snapshot' | 'reconcile_tx';
+  target: string;
+  status: 'planned' | 'applied' | 'skipped' | 'failed';
+  detail: string;
+}
+
+export interface RepairReport {
+  schemaVersion: 1;
+  dryRun: boolean;
+  actions: RepairAction[];
+  summary: {
+    planned: number;
+    applied: number;
+    skipped: number;
+    failed: number;
+  };
+}
+
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+const MAX_IMPORT_ENTRIES = 1000;
 
 const ImportBundleSchema = z.object({
   version: z.literal(1).optional(),
@@ -954,6 +1009,17 @@ export class AccountSwitchManager {
         : undefined;
       const fromAccountEmail = fromAccount?.email;
 
+      const existingTx = await readPendingTxJournal(this.home, provider);
+      if (existingTx && !opts?.force) {
+        throw new AccswError(
+          'state_conflict',
+          `Pending switch transaction (${existingTx.phase}) exists for ${provider}.`,
+          {
+            hint: `Run "accsw doctor" and "accsw repair --dry-run" to reconcile, or pass --force to recover.`,
+          },
+        );
+      }
+
       const txPath = getSwitchTxJournalPath(this.home, provider);
       const txJournal: SwitchTxJournal = {
         txId: crypto.randomUUID(),
@@ -965,29 +1031,48 @@ export class AccountSwitchManager {
       };
       await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600);
 
+      let enteredApplying = false;
+      const markApplying = async () => {
+        if (enteredApplying) return;
+        enteredApplying = true;
+        txJournal.phase = 'applying';
+        await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600);
+      };
+
       let result: SwitchResult;
       try {
-        result =
-          provider === 'antigravity'
-            ? await this.antigravity.switchToAccount(target, payload, {
-                ...opts,
-                fromAccountId: activeId,
-                fromAccountEmail,
-                fromAccount,
-                allKnownAccountIds: knownIds,
-                saveOutgoing: repairedDriftReason ? undefined : saveOutgoing,
-              })
-            : await adapter.switchToAccount(target, payload, {
-                ...opts,
-                fromAccountId: activeId,
-                fromAccountEmail,
-                saveOutgoing,
-                saveRotatedTarget,
-              });
+        if (provider === 'antigravity') {
+          result = await this.antigravity.switchToAccount(target, payload, {
+            ...opts,
+            fromAccountId: activeId,
+            fromAccountEmail,
+            fromAccount,
+            allKnownAccountIds: knownIds,
+            onApplying: markApplying,
+            saveOutgoing: repairedDriftReason ? undefined : saveOutgoing,
+          });
+        } else {
+          await markApplying();
+          result = await adapter.switchToAccount(target, payload, {
+            ...opts,
+            fromAccountId: activeId,
+            fromAccountEmail,
+            saveOutgoing,
+            saveRotatedTarget,
+          });
+        }
       } catch (err) {
-        if (err instanceof AccswError && err.code === 'credential_write_failed') {
+        const isCleanPreflight =
+          !enteredApplying ||
+          (provider !== 'antigravity' &&
+            err instanceof AccswError &&
+            (err.code === 'state_conflict' ||
+              err.code === 'credential_not_found' ||
+              err.code === 'account_not_found' ||
+              err.code === 'usage'));
+        if (!isCleanPreflight) {
           txJournal.phase = 'needs_recovery';
-          txJournal.error = err.message;
+          txJournal.error = redactSecrets(err instanceof Error ? err.message : String(err));
           await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600).catch(
             () => {},
           );
@@ -998,11 +1083,22 @@ export class AccountSwitchManager {
       }
 
       if (!result.switched) {
+        if (provider === 'antigravity' && enteredApplying) {
+          txJournal.phase = 'needs_recovery';
+          txJournal.error = `Adapter returned switched=false (${result.reason ?? 'unknown'}) after live mutation started`;
+          await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600).catch(
+            () => {},
+          );
+          throw new AccswError(
+            'state_conflict',
+            `Switch aborted cleanly-check failed after mutation started (${result.reason ?? 'unknown'}).`,
+          );
+        }
         await fsp.unlink(txPath).catch(() => {});
         return result;
       }
 
-      txJournal.phase = 'live_written';
+      txJournal.phase = 'committing';
       await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600);
 
       try {
@@ -1015,18 +1111,29 @@ export class AccountSwitchManager {
           await this.registry.mutate((draft) => {
             this.registry.setActiveAccount(draft, provider, target.id);
           });
-          await this.autoState.recordSwitch(provider, activeId, target.id);
         }
       } catch (err) {
         txJournal.phase = 'needs_recovery';
-        txJournal.error = err instanceof Error ? err.message : String(err);
+        txJournal.error = redactSecrets(err instanceof Error ? err.message : String(err));
         await atomicWriteFile(txPath, `${JSON.stringify(txJournal, null, 2)}\n`, 0o600).catch(
           () => {},
         );
         throw err;
       }
 
+      // Registry + live store are consistent: clear switch tx journal before ancillary telemetry update
       await fsp.unlink(txPath).catch(() => {});
+
+      if (!repairedDriftReason) {
+        try {
+          await this.autoState.recordSwitch(provider, activeId, target.id);
+        } catch (err) {
+          result.warnings.push(
+            `Switch committed, but updating autoswitch cooldown state failed: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
+          );
+        }
+      }
+
       return result;
     });
   }
@@ -1085,6 +1192,18 @@ export class AccountSwitchManager {
         const events: AutoSwitchEvent[] = [];
 
         for (const pid of targetProviders) {
+          const pendingTx = await readPendingTxJournal(this.home, pid);
+          if (pendingTx) {
+            events.push({
+              schemaVersion: 1,
+              provider: pid,
+              event: 'no-switch',
+              ts: new Date().toISOString(),
+              reason: 'pending_recovery',
+            });
+            continue;
+          }
+
           const ordered = this.registry.listAccounts(reg, pid);
           if (ordered.length < 2) continue;
 
@@ -1108,23 +1227,52 @@ export class AccountSwitchManager {
           );
 
           if (decision.action === 'switch' && decision.target) {
-            if (!opts?.dryRun) {
-              await this.switchAccount(pid, decision.target.id, { restartDaemon: true });
+            if (opts?.dryRun) {
+              events.push({
+                schemaVersion: 1,
+                provider: pid,
+                event: 'switch',
+                ts: new Date().toISOString(),
+                fromAccountId: activeId,
+                toAccountId: decision.target.id,
+                reason: decision.reason,
+                details: {
+                  dryRun: true,
+                  measuredWindow: decision.measuredWindow,
+                  toLabel: accountDisplayLabel(decision.target),
+                },
+              });
+            } else {
+              const switchRes = await this.switchAccount(pid, decision.target.id, {
+                restartDaemon: true,
+              });
+              if (switchRes.switched) {
+                events.push({
+                  schemaVersion: 1,
+                  provider: pid,
+                  event: 'switch',
+                  ts: new Date().toISOString(),
+                  fromAccountId: activeId,
+                  toAccountId: decision.target.id,
+                  reason: decision.reason,
+                  details: {
+                    dryRun: false,
+                    measuredWindow: decision.measuredWindow,
+                    toLabel: accountDisplayLabel(decision.target),
+                  },
+                });
+              } else {
+                events.push({
+                  schemaVersion: 1,
+                  provider: pid,
+                  event: 'no-switch',
+                  ts: new Date().toISOString(),
+                  fromAccountId: activeId,
+                  toAccountId: decision.target.id,
+                  reason: switchRes.reason ?? 'switch_deferred',
+                });
+              }
             }
-            events.push({
-              schemaVersion: 1,
-              provider: pid,
-              event: 'switch',
-              ts: new Date().toISOString(),
-              fromAccountId: activeId,
-              toAccountId: decision.target.id,
-              reason: decision.reason,
-              details: {
-                dryRun: Boolean(opts?.dryRun),
-                measuredWindow: decision.measuredWindow,
-                toLabel: accountDisplayLabel(decision.target),
-              },
-            });
           } else if (decision.action === 'all-exhausted') {
             events.push({
               schemaVersion: 1,
@@ -1330,6 +1478,12 @@ export class AccountSwitchManager {
 
     if (opts.cpa || opts.providerHint === 'codex') {
       const list = Array.isArray(parsedJson) ? parsedJson : [parsedJson];
+      if (list.length > MAX_IMPORT_ENTRIES) {
+        throw new AccswError(
+          'usage',
+          `Import bundle exceeds maximum allowed entry count (${MAX_IMPORT_ENTRIES})`,
+        );
+      }
       // Preflight: parse & validate every Codex entry before mutating registry or vault
       const prepared: Array<{ account: AccountRecord; payloadSerialized: string }> = [];
       const seenIds = new Set<string>();
@@ -1348,9 +1502,9 @@ export class AccountSwitchManager {
         prepared.push(built);
       }
 
-      await this.registry.mutate(async (reg) => {
-        const written: Array<{ provider: ProviderId; id: string; prior: string | null }> = [];
-        try {
+      const written: Array<{ provider: ProviderId; id: string; prior: string | null }> = [];
+      try {
+        await this.registry.mutate(async (reg) => {
           for (const built of prepared) {
             const exists = reg.accounts.some(
               (a) => a.provider === 'codex' && a.id === built.account.id,
@@ -1369,17 +1523,11 @@ export class AccountSwitchManager {
             this.registry.upsertAccount(reg, { ...built.account, slot });
             imported += 1;
           }
-        } catch (err) {
-          for (const w of [...written].reverse()) {
-            if (w.prior !== null) {
-              await this.vault.saveSecret(w.provider, w.id, w.prior).catch(() => {});
-            } else {
-              await this.vault.deleteSecret(w.provider, w.id).catch(() => {});
-            }
-          }
-          throw err;
-        }
-      });
+        });
+      } catch (err) {
+        await this.rollbackImportVaultWrites(written, err);
+        throw err;
+      }
       return { imported, skipped };
     }
 
@@ -1389,6 +1537,12 @@ export class AccountSwitchManager {
       throw new AccswError(
         'usage',
         `Invalid accsw import bundle format: ${firstIssue ? `${firstIssue.path.join('.')} ${firstIssue.message}` : 'schema mismatch'}`,
+      );
+    }
+    if (parsedBundle.data.entries.length > MAX_IMPORT_ENTRIES) {
+      throw new AccswError(
+        'usage',
+        `Import bundle exceeds maximum allowed entry count (${MAX_IMPORT_ENTRIES})`,
       );
     }
 
@@ -1406,9 +1560,9 @@ export class AccountSwitchManager {
       validateProviderSecretForImport(entry.account, entry.secret);
     }
 
-    await this.registry.mutate(async (reg) => {
-      const written: Array<{ provider: ProviderId; id: string; prior: string | null }> = [];
-      try {
+    const written: Array<{ provider: ProviderId; id: string; prior: string | null }> = [];
+    try {
+      await this.registry.mutate(async (reg) => {
         for (const entry of parsedBundle.data.entries) {
           const exists = reg.accounts.some(
             (a) => a.provider === entry.account.provider && a.id === entry.account.id,
@@ -1432,19 +1586,52 @@ export class AccountSwitchManager {
           this.registry.upsertAccount(reg, { ...entry.account, slot });
           imported += 1;
         }
-      } catch (err) {
-        for (const w of [...written].reverse()) {
-          if (w.prior !== null) {
-            await this.vault.saveSecret(w.provider, w.id, w.prior).catch(() => {});
-          } else {
-            await this.vault.deleteSecret(w.provider, w.id).catch(() => {});
-          }
-        }
-        throw err;
-      }
-    });
+      });
+    } catch (err) {
+      await this.rollbackImportVaultWrites(written, err);
+      throw err;
+    }
 
     return { imported, skipped };
+  }
+
+  private async rollbackImportVaultWrites(
+    written: Array<{ provider: ProviderId; id: string; prior: string | null }>,
+    cause: unknown,
+  ): Promise<void> {
+    if (written.length === 0) return;
+    const rollbackFailures: string[] = [];
+    for (const w of [...written].reverse()) {
+      try {
+        if (w.prior !== null) {
+          await this.vault.saveSecret(w.provider, w.id, w.prior);
+        } else {
+          await this.vault.deleteSecret(w.provider, w.id);
+        }
+      } catch (rbErr) {
+        rollbackFailures.push(
+          `${w.provider}:${w.id} (${redactSecrets(rbErr instanceof Error ? rbErr.message : String(rbErr))})`,
+        );
+      }
+    }
+    if (rollbackFailures.length > 0) {
+      const txPath = getSwitchTxJournalPath(this.home, 'import');
+      const journal: SwitchTxJournal = {
+        txId: crypto.randomUUID(),
+        provider: 'import',
+        phase: 'needs_recovery',
+        startedAt: new Date().toISOString(),
+        error: `Import rollback incomplete: ${rollbackFailures.join('; ')}`,
+      };
+      await atomicWriteFile(txPath, `${JSON.stringify(journal, null, 2)}\n`, 0o600).catch(
+        () => {},
+      );
+      throw new AccswError(
+        'credential_write_failed',
+        `Import failed and vault rollback was incomplete (${rollbackFailures.join('; ')}); cause: ${redactSecrets(cause instanceof Error ? cause.message : String(cause))}`,
+        { cause },
+      );
+    }
   }
 
   public async redeemCodexResetCredit(opts: {
@@ -1525,6 +1712,259 @@ export class AccountSwitchManager {
 
   public async doctor(): Promise<DoctorReport> {
     return runDoctor(this.home, this.osSecurity);
+  }
+
+  public async repair(opts?: {
+    dryRun?: boolean;
+    migrateVault?: boolean;
+    reconcileTx?: boolean;
+    provider?: ProviderId;
+  }): Promise<RepairReport> {
+    const dryRun = opts?.dryRun !== false;
+    const migrateVault = opts?.migrateVault !== false;
+    const reconcileTx = opts?.reconcileTx !== false;
+    const actions: RepairAction[] = [];
+
+    const reg = await this.registry.load();
+    const accounts = opts?.provider
+      ? reg.accounts.filter((a) => a.provider === opts.provider)
+      : reg.accounts;
+
+    if (migrateVault) {
+      // Detect any legacy v1 filename collisions within the same provider before migrating
+      const v1OwnerMap = new Map<string, string[]>();
+      for (const acc of accounts) {
+        const key = `${acc.provider}:${legacyVaultV1Filename(acc.id).toLowerCase()}`;
+        const list = v1OwnerMap.get(key) ?? [];
+        list.push(acc.id);
+        v1OwnerMap.set(key, list);
+      }
+
+      for (const acc of accounts) {
+        const v2Path = this.vault.snapshotPath(acc.provider, acc.id);
+        const v1Path = this.vault.legacySnapshotPath(acc.provider, acc.id);
+        if (v2Path === v1Path) continue;
+        if (fs.existsSync(v2Path) || !fs.existsSync(v1Path)) continue;
+
+        const key = `${acc.provider}:${legacyVaultV1Filename(acc.id).toLowerCase()}`;
+        const owners = v1OwnerMap.get(key) ?? [];
+        if (owners.length > 1) {
+          actions.push({
+            kind: 'migrate_vault_v1',
+            target: `${acc.provider}:${acc.id}`,
+            status: 'failed',
+            detail: `Legacy v1 vault filename collision across accounts (${owners.join(', ')}); re-authenticate affected accounts.`,
+          });
+          continue;
+        }
+
+        if (dryRun) {
+          actions.push({
+            kind: 'migrate_vault_v1',
+            target: `${acc.provider}:${acc.id}`,
+            status: 'planned',
+            detail: `Would encrypt ${accountDisplayLabel(acc)} from legacy v1 vault into v2 per-account AAD format and remove ${path.basename(v1Path)}.`,
+          });
+          continue;
+        }
+
+        try {
+          const original = await this.vault.loadSecret(acc.provider, acc.id);
+          if (original === null) {
+            actions.push({
+              kind: 'migrate_vault_v1',
+              target: `${acc.provider}:${acc.id}`,
+              status: 'failed',
+              detail: 'Legacy v1 vault file could not be read.',
+            });
+            continue;
+          }
+          await this.vault.saveSecret(acc.provider, acc.id, original);
+          const readBack = await this.vault.loadSecret(acc.provider, acc.id);
+          if (readBack !== original) {
+            throw new AccswError('vault_error', 'Post-migration vault readback mismatch');
+          }
+          const v1StillExists = fs.existsSync(v1Path);
+          actions.push({
+            kind: 'migrate_vault_v1',
+            target: `${acc.provider}:${acc.id}`,
+            status: v1StillExists ? 'failed' : 'applied',
+            detail: v1StillExists
+              ? `Migrated to v2, but could not remove legacy v1 file ${path.basename(v1Path)}.`
+              : `Migrated ${accountDisplayLabel(acc)} to v2 and verified readback.`,
+          });
+        } catch (err) {
+          actions.push({
+            kind: 'migrate_vault_v1',
+            target: `${acc.provider}:${acc.id}`,
+            status: 'failed',
+            detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+          });
+        }
+      }
+
+      if (!opts?.provider || opts.provider === 'antigravity') {
+        const agySnapBase = path.join(getDesktopSnapshotsDir(this.home), 'antigravity');
+        const snapDirs = await fsp.readdir(agySnapBase, { withFileTypes: true }).catch(() => []);
+        for (const entry of snapDirs) {
+          if (!entry.isDirectory()) continue;
+          const snapState = inspectDesktopSnapshotState(this.home, entry.name);
+          if (snapState !== 'legacy_plaintext' && snapState !== 'mixed') continue;
+
+          if (dryRun) {
+            actions.push({
+              kind: 'migrate_desktop_snapshot',
+              target: `antigravity:${entry.name}`,
+              status: 'planned',
+              detail: `Would encrypt legacy plaintext Antigravity Desktop snapshot (${snapState}) into snapshot.enc.`,
+            });
+            continue;
+          }
+
+          try {
+            const res = await migrateLegacyDesktopSnapshot(this.home, entry.name, {
+              osSecurity: this.osSecurity,
+            });
+            actions.push({
+              kind: 'migrate_desktop_snapshot',
+              target: `antigravity:${entry.name}`,
+              status: res.cleanedPlaintext ? 'applied' : 'failed',
+              detail: res.cleanedPlaintext
+                ? 'Encrypted Desktop snapshot into snapshot.enc and removed legacy plaintext artifacts.'
+                : res.warnings.join(' '),
+            });
+          } catch (err) {
+            actions.push({
+              kind: 'migrate_desktop_snapshot',
+              target: `antigravity:${entry.name}`,
+              status: 'failed',
+              detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+            });
+          }
+        }
+      }
+    }
+
+    if (reconcileTx) {
+      const providersToCheck: ProviderId[] = opts?.provider ? [opts.provider] : [...ALL_PROVIDERS];
+      for (const pid of providersToCheck) {
+        const tx = await readPendingTxJournal(this.home, pid);
+        if (!tx) continue;
+
+        const liveAccId = await this.detectLiveAccountIdReadOnly(pid, reg);
+        const matchedAccount =
+          liveAccId && (liveAccId === tx.toAccountId || liveAccId === tx.fromAccountId)
+            ? reg.accounts.find((a) => a.provider === pid && a.id === liveAccId)
+            : undefined;
+
+        if (!matchedAccount) {
+          actions.push({
+            kind: 'reconcile_tx',
+            target: pid,
+            status: 'skipped',
+            detail: `Pending tx (${tx.phase}) references ${tx.toAccountId ?? 'unknown'}, which does not match live credential (${liveAccId ?? 'none'}). Inspect with "accsw doctor" and run "accsw switch ${pid} <account> --force" or re-authenticate.`,
+          });
+          continue;
+        }
+
+        if (dryRun) {
+          actions.push({
+            kind: 'reconcile_tx',
+            target: pid,
+            status: 'planned',
+            detail: `Live credential matches ${accountDisplayLabel(matchedAccount)}; would align activeAccountId to ${matchedAccount.id} and clear pending journal.`,
+          });
+          continue;
+        }
+
+        try {
+          await withFileLock(path.join(this.home, `switch-${pid}.lock`), async () => {
+            await this.registry.mutate((draft) => {
+              this.registry.setActiveAccount(draft, pid, matchedAccount.id);
+            });
+            await fsp.unlink(getSwitchTxJournalPath(this.home, pid));
+          });
+          actions.push({
+            kind: 'reconcile_tx',
+            target: pid,
+            status: 'applied',
+            detail: `Reconciled active ${pid} account to ${accountDisplayLabel(matchedAccount)} and cleared pending tx journal.`,
+          });
+        } catch (err) {
+          actions.push({
+            kind: 'reconcile_tx',
+            target: pid,
+            status: 'failed',
+            detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+          });
+        }
+      }
+    }
+
+    const summary = {
+      planned: actions.filter((a) => a.status === 'planned').length,
+      applied: actions.filter((a) => a.status === 'applied').length,
+      skipped: actions.filter((a) => a.status === 'skipped').length,
+      failed: actions.filter((a) => a.status === 'failed').length,
+    };
+
+    return {
+      schemaVersion: 1,
+      dryRun,
+      actions,
+      summary,
+    };
+  }
+
+  private async detectLiveAccountIdReadOnly(
+    provider: ProviderId,
+    reg: RegistryData,
+  ): Promise<string | null> {
+    try {
+      const pAccounts = reg.accounts.filter((a) => a.provider === provider);
+      if (provider === 'antigravity') {
+        const live = await readLiveAgyCredential(this.osSecurity).catch(() => null);
+        if (!live) return null;
+        const matched = pAccounts.find(
+          (a) => verifyAntigravityCredentialMatchesAccount(live.parsed, a).ok,
+        );
+        return matched?.id ?? live.parsed.accountId;
+      }
+      if (provider === 'codex') {
+        const raw = await fsp.readFile(getCodexAuthPath(), 'utf8').catch(() => null);
+        if (!raw) return null;
+        const parsed = parseCodexAuthJson(raw);
+        if (parsed.recordKey) {
+          const idFromKey = codexAccountIdFromRecordKey(parsed.recordKey);
+          if (pAccounts.some((a) => a.id === idFromKey)) return idFromKey;
+        }
+        const matched = pAccounts.find(
+          (a) =>
+            (parsed.chatgptAccountId &&
+              a.externalIds.chatgptAccountId === parsed.chatgptAccountId &&
+              (!parsed.chatgptUserId ||
+                a.externalIds.chatgptUserId === parsed.chatgptUserId)) ||
+            (parsed.email && a.email.toLowerCase() === parsed.email.toLowerCase()),
+        );
+        return matched?.id ?? null;
+      }
+      if (provider === 'claude') {
+        const live = await readLiveClaudeCredentials(this.osSecurity).catch(() => null);
+        if (!live?.raw) return null;
+        if (looksLikeClaudeApiKey(live.raw)) {
+          const matched = pAccounts.find((a) => a.authMethod === 'api_key');
+          return matched?.id ?? null;
+        }
+        const oauth = extractClaudeOAuthData(live.raw);
+        if (!oauth) return null;
+        const matched = pAccounts.find((a) => a.authMethod === 'oauth');
+        if (pAccounts.length === 1 && matched) return matched.id;
+        return null;
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 }
 

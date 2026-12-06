@@ -12,6 +12,7 @@ import {
   displayAlias,
   expectedVaultFilenames,
   normalizeProviderId,
+  redactSecrets,
 } from '@accsw/core';
 import {
   AccountSwitchManager,
@@ -114,21 +115,32 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
       try {
         await fn(...args);
       } catch (err) {
-        if (isJson) {
-          emitJsonError(cmdName, err);
-        } else if (err instanceof AccswError) {
-          process.stderr.write(`${pill('ERROR', PALETTE.err, [255, 255, 255])} ${fg(PALETTE.err, err.message, { bold: true })}\n`);
-          if (err.hint) process.stderr.write(`  ${fg(PALETTE.cyan, 'hint:')} ${fg(PALETTE.muted, err.hint)}\n`);
-          if (err.candidates?.length) {
-            process.stderr.write(`  ${fg(PALETTE.gold, 'candidates:')}\n`);
-            for (const c of err.candidates) {
-              process.stderr.write(`    ${fg(PALETTE.violet, GLYPHS.arrow)} ${fg(PALETTE.text, c.label)} ${fg(PALETTE.dim, `(${c.id})`)}\n`);
+        if (err instanceof AccswError) {
+          const safeErr = new AccswError(err.code, redactSecrets(err.message), {
+            hint: err.hint ? redactSecrets(err.hint) : undefined,
+            candidates: err.candidates,
+          });
+          if (isJson) {
+            emitJsonError(cmdName, safeErr);
+          } else {
+            process.stderr.write(`${pill('ERROR', PALETTE.err, [255, 255, 255])} ${fg(PALETTE.err, safeErr.message, { bold: true })}\n`);
+            if (safeErr.hint) process.stderr.write(`  ${fg(PALETTE.cyan, 'hint:')} ${fg(PALETTE.muted, safeErr.hint)}\n`);
+            if (safeErr.candidates?.length) {
+              process.stderr.write(`  ${fg(PALETTE.gold, 'candidates:')}\n`);
+              for (const c of safeErr.candidates) {
+                process.stderr.write(`    ${fg(PALETTE.violet, GLYPHS.arrow)} ${fg(PALETTE.text, c.label)} ${fg(PALETTE.dim, `(${c.id})`)}\n`);
+              }
             }
           }
         } else {
-          process.stderr.write(
-            `${pill('ERROR', PALETTE.err, [255, 255, 255])} ${fg(PALETTE.err, err instanceof Error ? err.message : String(err), { bold: true })}\n`,
-          );
+          const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+          if (isJson) {
+            emitJsonError(cmdName, new Error(safeMsg));
+          } else {
+            process.stderr.write(
+              `${pill('ERROR', PALETTE.err, [255, 255, 255])} ${fg(PALETTE.err, safeMsg, { bold: true })}\n`,
+            );
+          }
         }
         process.exitCode = err instanceof AccswError && err.code === 'usage' ? 2 : 1;
       }
@@ -1317,6 +1329,56 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
         if (opts.json) emitJsonSuccess('doctor', report);
         else process.stdout.write(`${renderDoctorReport(report)}\n`);
       }),
+    );
+
+  program
+    .command('repair')
+    .description('Preview or apply safe v1->v2 vault/snapshot migration and transaction reconciliation')
+    .option('--apply', 'Apply planned repairs (defaults to read-only --dry-run)')
+    .option('--dry-run', 'Preview planned repairs without modifying files (default)')
+    .option('--provider <provider>', 'Limit repair to one provider')
+    .option('--no-migrate-vault', 'Skip legacy vault/snapshot migration')
+    .option('--no-reconcile-tx', 'Skip pending transaction reconciliation')
+    .option('--json', 'Output machine-readable JSON')
+    .action(
+      wrapAction(
+        'repair',
+        async (opts: {
+          apply?: boolean;
+          dryRun?: boolean;
+          provider?: string;
+          migrateVault?: boolean;
+          reconcileTx?: boolean;
+          json?: boolean;
+        }) => {
+          const provider = opts.provider ? requireProvider(opts.provider) : undefined;
+          const dryRun = opts.dryRun ? true : !opts.apply;
+          const report = await manager.repair({
+            dryRun,
+            migrateVault: opts.migrateVault,
+            reconcileTx: opts.reconcileTx,
+            provider,
+          });
+          if (opts.json) {
+            emitJsonSuccess('repair', report);
+          } else {
+            const tag = report.dryRun
+              ? pill('DRY-RUN', PALETTE.warn, [24, 16, 4])
+              : pill('REPAIR', PALETTE.ok, [8, 22, 16]);
+            const lines = [
+              `${tag} ${fg(PALETTE.text, `${report.actions.length} action(s): ${report.summary.planned} planned, ${report.summary.applied} applied, ${report.summary.skipped} skipped, ${report.summary.failed} failed`, { bold: true })}`,
+              ...report.actions.map(
+                (a) =>
+                  `  ${fg(PALETTE.cyan, `[${a.status}]`)} ${fg(PALETTE.text, `${a.kind} (${a.target})`)} — ${fg(PALETTE.muted, a.detail)}`,
+              ),
+            ];
+            process.stdout.write(`${renderInfoBox('RECOVERY & MIGRATION', lines)}\n`);
+          }
+          if (report.summary.failed > 0) {
+            process.exitCode = 1;
+          }
+        },
+      ),
     );
 
   program
