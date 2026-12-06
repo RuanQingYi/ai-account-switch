@@ -542,4 +542,255 @@ describe('AntigravityAdapter', () => {
     expect(env.ANTIGRAVITY_GEMINI_DIR).toBeUndefined();
     expect(env.ANTIGRAVITY_APP_DATA_DIR).toBeUndefined();
   });
+
+  it('H01: matches exact Google sub before email fallback and throws state_conflict on sub/duplicate ambiguity', async () => {
+    const { findMatchingAntigravityAccount } = await import('../../packages/providers/src/antigravity/index.js');
+    const baseRec = (id: string, email: string, sub?: string) => ({
+      id,
+      provider: 'antigravity' as const,
+      slot: 1,
+      email,
+      authMethod: 'consumer',
+      externalIds: sub ? { sub } : {},
+      addedAt: '2026-12-01T00:00:00Z',
+    });
+
+    // Exact sub must win even when an earlier account shares email without sub
+    const accEmailOnly = baseRec('acct_email_only', 'shared@gmail.com');
+    const accSubExact = baseRec('acct_sub_exact', 'old-email@gmail.com', 'sub-target');
+    const matched = findMatchingAntigravityAccount([accEmailOnly, accSubExact], {
+      id: 'acct_incoming',
+      email: 'shared@gmail.com',
+      authMethod: 'consumer',
+      externalIds: { sub: 'sub-target' },
+    });
+    expect(matched?.id).toBe('acct_sub_exact');
+
+    // Conflicting sub on matching email -> state_conflict
+    expect(() =>
+      findMatchingAntigravityAccount([baseRec('acct_1', 'user@gmail.com', 'sub-old')], {
+        id: 'acct_2',
+        email: 'user@gmail.com',
+        authMethod: 'consumer',
+        externalIds: { sub: 'sub-new' },
+      }),
+    ).toThrow(/different Google subject/i);
+
+    // Duplicate email records -> state_conflict instead of picking [0]
+    expect(() =>
+      findMatchingAntigravityAccount(
+        [baseRec('acct_a', 'dup@gmail.com'), baseRec('acct_b', 'dup@gmail.com')],
+        {
+          id: 'acct_c',
+          email: 'dup@gmail.com',
+          authMethod: 'consumer',
+          externalIds: {},
+        },
+      ),
+    ).toThrow(/Multiple Antigravity accounts share email/i);
+  });
+
+  it('H02: fails closed on mismatched stored payload even with force and defers desktop-only switch when running', async () => {
+    const { AntigravityAdapter } = await import('../../packages/providers/src/antigravity/index.js');
+    const home = path.join(getAccswHome(), 'agy-h02-test');
+    const cliDir = path.join(home, 'gemini-cli');
+    const tokenFile = path.join(cliDir, 'antigravity-oauth-token');
+    const desktopDir = path.join(home, 'desktop-dir');
+    process.env.AGY_AUTH_AGY_TOKEN_FILE = tokenFile;
+    process.env.AGY_AUTH_DESKTOP_TOKEN_FILE = path.join(home, 'jetski-standalone-oauth-token');
+    process.env.AGY_AUTH_STORAGE = 'file';
+    process.env.AGY_DESKTOP_HOME = desktopDir;
+    await fsp.mkdir(cliDir, { recursive: true });
+    await fsp.mkdir(desktopDir, { recursive: true });
+
+    const makeJwt = (payload: Record<string, unknown>) =>
+      `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+
+    const payloadA = JSON.stringify({
+      token: { access_token: 'ya29.A', token_type: 'Bearer', refresh_token: '1//rA' },
+      auth_method: 'consumer',
+      id_token: makeJwt({ email: 'a@gmail.com', sub: 'sub-A' }),
+    });
+    const payloadB = JSON.stringify({
+      token: { access_token: 'ya29.B', token_type: 'Bearer', refresh_token: '1//rB' },
+      auth_method: 'consumer',
+      id_token: makeJwt({ email: 'b@gmail.com', sub: 'sub-B' }),
+    });
+    await fsp.writeFile(tokenFile, payloadA, 'utf8');
+
+    const sec = new MemoryOsSecurityBackend();
+    const adapter = new AntigravityAdapter(home, sec, {} as never);
+    const targetA = {
+      id: 'acct_a',
+      provider: 'antigravity' as const,
+      slot: 1,
+      email: 'a@gmail.com',
+      authMethod: 'consumer',
+      externalIds: { sub: 'sub-A' },
+      addedAt: '2026-12-01T00:00:00Z',
+    };
+
+    // Stored payload belongs to B -> MUST throw state_conflict even with force: true and leave live token untouched
+    await expect(
+      adapter.switchToAccount(targetA, payloadB, { force: true, target: 'cli' }),
+    ).rejects.toThrow(/does not match account identity/i);
+    expect(parseAgyCredential(await fsp.readFile(tokenFile, 'utf8')).email).toBe('a@gmail.com');
+
+    // Desktop-only switch while Desktop is running without --relaunch/--close-desktop -> switched: false
+    const deferred = await adapter.switchToAccount(targetA, payloadA, {
+      target: 'desktop',
+      inspectDesktopPids: async () => ({ pids: [99999], verified: true }),
+    });
+    expect(deferred.switched).toBe(false);
+    expect(deferred.reason).toBe('desktop_running_deferred');
+  });
+
+  it('H03 & H05: encrypts desktop snapshots, blocks symlinks/tampering, rolls back failed restore, and filters non-Antigravity language servers', async () => {
+    const {
+      isAntigravityDesktopProcess,
+      restoreAgyDesktopProfile,
+      snapshotAgyDesktopProfile,
+    } = await import('../../packages/providers/src/antigravity/desktop.js');
+
+    // H05: strict process matching
+    expect(isAntigravityDesktopProcess('Antigravity.exe', 'C:\\Users\\u\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe')).toBe(true);
+    expect(
+      isAntigravityDesktopProcess(
+        'language_server_windows_x64.exe',
+        'C:\\Users\\u\\AppData\\Local\\Programs\\Antigravity\\resources\\language_server_windows_x64.exe',
+      ),
+    ).toBe(true);
+    expect(
+      isAntigravityDesktopProcess(
+        'language_server.exe',
+        'C:\\Users\\dev\\.vscode\\extensions\\rust-analyzer\\language_server.exe',
+      ),
+    ).toBe(false);
+    expect(isAntigravityDesktopProcess('language_server.exe', 'C:\\go\\bin\\language_server.exe')).toBe(false);
+    expect(isAntigravityDesktopProcess('agy.exe', 'C:\\Users\\u\\bin\\agy.exe')).toBe(false);
+
+    // H03: encrypted snapshot + tamper rejection + rollback on mid-write error
+    const home = path.join(getAccswHome(), 'agy-h03-test');
+    const configDir = path.join(home, 'desktop-config');
+    await fsp.mkdir(path.join(configDir, 'Local Storage'), { recursive: true });
+    await fsp.writeFile(path.join(configDir, 'Cookies'), 'SUPER_SECRET_COOKIE_VALUE_123', 'utf8');
+    await fsp.writeFile(path.join(configDir, 'Preferences'), '{"theme":"dark"}', 'utf8');
+    await fsp.writeFile(path.join(configDir, 'Local Storage', 'level.dat'), 'ls-original', 'utf8');
+
+    const sec = new MemoryOsSecurityBackend();
+    const ok = await snapshotAgyDesktopProfile(home, 'acct_h03', { osSecurity: sec, configDir });
+    expect(ok).toBe(true);
+
+    const encFile = path.join(home, 'desktop-snapshots', 'antigravity', 'acct_h03', 'snapshot.enc');
+    const rawEnc = await fsp.readFile(encFile, 'utf8');
+    expect(rawEnc.startsWith('accsw-vault:v2:')).toBe(true);
+    expect(rawEnc).not.toContain('SUPER_SECRET_COOKIE_VALUE_123');
+
+    // Modify live files, then fail mid-restore -> original live files must be rolled back
+    await fsp.writeFile(path.join(configDir, 'Cookies'), 'LIVE_BEFORE_RESTORE', 'utf8');
+    await fsp.writeFile(path.join(configDir, 'Preferences'), '{"theme":"light"}', 'utf8');
+    let writeCount = 0;
+    await expect(
+      restoreAgyDesktopProfile({
+        home,
+        accountId: 'acct_h03',
+        isGcp: false,
+        allAccountIds: ['acct_h03'],
+        osSecurity: sec,
+        configDir,
+        onBeforeFileWrite: () => {
+          writeCount += 1;
+          if (writeCount === 2) throw new Error('simulated disk error');
+        },
+      }),
+    ).rejects.toThrow(/simulated disk error/);
+    expect(await fsp.readFile(path.join(configDir, 'Cookies'), 'utf8')).toBe('LIVE_BEFORE_RESTORE');
+    expect(await fsp.readFile(path.join(configDir, 'Preferences'), 'utf8')).toBe('{"theme":"light"}');
+
+    // Clean restore succeeds
+    await restoreAgyDesktopProfile({
+      home,
+      accountId: 'acct_h03',
+      isGcp: false,
+      allAccountIds: ['acct_h03'],
+      osSecurity: sec,
+      configDir,
+    });
+    expect(await fsp.readFile(path.join(configDir, 'Cookies'), 'utf8')).toBe('SUPER_SECRET_COOKIE_VALUE_123');
+
+    // Tampered snapshot fails decryption
+    await fsp.writeFile(encFile, `${rawEnc.trim().slice(0, -4)}AAAA\n`, 'utf8');
+    await expect(
+      restoreAgyDesktopProfile({
+        home,
+        accountId: 'acct_h03',
+        isGcp: false,
+        allAccountIds: ['acct_h03'],
+        osSecurity: sec,
+        configDir,
+      }),
+    ).rejects.toThrow();
+
+    // Symlinked/junctioned Local Storage rejected during snapshot
+    const externalDir = path.join(home, 'external-dir');
+    await fsp.mkdir(externalDir, { recursive: true });
+    await fsp.rm(path.join(configDir, 'Local Storage'), { recursive: true, force: true });
+    await fsp.symlink(
+      externalDir,
+      path.join(configDir, 'Local Storage'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    await expect(
+      snapshotAgyDesktopProfile(home, 'acct_h03_sym', { osSecurity: sec, configDir }),
+    ).rejects.toThrow(/symlinked/i);
+  });
+
+  it('H11: prepareAgySessionDir with shareHistory=false isolates brain/conversations and safely unlinks prior junctions', async () => {
+    const { prepareAgySessionDir } = await import('../../packages/providers/src/antigravity/index.js');
+    const base = path.join(getAccswHome(), 'agy-h11-isolation');
+    const fakeRealHome = path.join(base, 'real-home');
+    const realBrainFile = path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'brain', 'keep-me.txt');
+    const realConvFile = path.join(fakeRealHome, '.gemini', 'antigravity-cli', 'conversations', 'keep.db');
+    await fsp.mkdir(path.join(fakeRealHome, '.gemini', 'config'), { recursive: true });
+    await fsp.mkdir(path.dirname(realBrainFile), { recursive: true });
+    await fsp.mkdir(path.dirname(realConvFile), { recursive: true });
+    await fsp.writeFile(path.join(fakeRealHome, '.gemini', 'config', 'settings.json'), '{"cfg":1}');
+    await fsp.writeFile(realBrainFile, 'real-brain-data');
+    await fsp.writeFile(realConvFile, 'real-conv-data');
+
+    const accswHome = path.join(base, 'accsw-home');
+    // First create with shared history (creates junctions)
+    const sessionHome = await prepareAgySessionDir({
+      home: accswHome,
+      accountId: 'agy_iso_h11',
+      payloadSerialized: '{"tok":1}',
+      realHome: fakeRealHome,
+      shareHistory: true,
+    });
+    expect(
+      (await fsp.lstat(path.join(sessionHome, '.gemini', 'antigravity-cli', 'brain'))).isSymbolicLink(),
+    ).toBe(true);
+
+    // Now switch to shareHistory: false -> must unlink junctions, create isolated dirs, and NOT touch real target files
+    await prepareAgySessionDir({
+      home: accswHome,
+      accountId: 'agy_iso_h11',
+      payloadSerialized: '{"tok":2}',
+      realHome: fakeRealHome,
+      shareHistory: false,
+    });
+    const brainStat = await fsp.lstat(path.join(sessionHome, '.gemini', 'antigravity-cli', 'brain'));
+    const convStat = await fsp.lstat(path.join(sessionHome, '.gemini', 'antigravity-cli', 'conversations'));
+    expect(brainStat.isSymbolicLink()).toBe(false);
+    expect(brainStat.isDirectory()).toBe(true);
+    expect(convStat.isSymbolicLink()).toBe(false);
+    expect(convStat.isDirectory()).toBe(true);
+    // Config remains linked
+    expect(
+      await fsp.readFile(path.join(sessionHome, '.gemini', 'config', 'settings.json'), 'utf8'),
+    ).toBe('{"cfg":1}');
+    // Real target data untouched
+    expect(await fsp.readFile(realBrainFile, 'utf8')).toBe('real-brain-data');
+    expect(await fsp.readFile(realConvFile, 'utf8')).toBe('real-conv-data');
+  });
 });

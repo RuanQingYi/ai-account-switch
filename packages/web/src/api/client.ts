@@ -102,6 +102,7 @@ export interface RegistrySettings {
   claudeHeaderProbe: boolean;
   claudeFableProbe: boolean;
   claudeShareHistory: boolean;
+  agyShareHistory?: boolean;
   autoswitch: {
     threshold: number;
     weeklyThreshold: number;

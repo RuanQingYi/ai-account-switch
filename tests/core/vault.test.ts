@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   EncryptedVault,
   MemoryOsSecurityBackend,
   RollingBackupStore,
   atomicWriteFile,
+  expectedVaultFilenames,
   getAccswHome,
 } from '../../packages/core/src/index.js';
 
@@ -26,6 +27,44 @@ describe('EncryptedVault & RollingBackupStore', () => {
     const tampered = `${raw.slice(0, -4)}AAAA`;
     fs.writeFileSync(file, tampered, 'utf8');
     await expect(vault.loadSecret('claude', 'acct-1')).rejects.toThrow();
+  });
+
+  it('binds vault v2 AAD per account, avoids ID collisions, rejects bad providers, and reads legacy v1 files seamlessly', async () => {
+    const home = path.join(getAccswHome(), 'vault-test-v2');
+    const security = new MemoryOsSecurityBackend();
+    const vault = new EncryptedVault(home, security);
+
+    // 1. Previously colliding account IDs stay completely separate
+    await vault.saveSecret('codex', 'acct:1', '{"id":"colon"}');
+    await vault.saveSecret('codex', 'acct/1', '{"id":"slash"}');
+    expect(await vault.loadSecret('codex', 'acct:1')).toBe('{"id":"colon"}');
+    expect(await vault.loadSecret('codex', 'acct/1')).toBe('{"id":"slash"}');
+    expect(vault.snapshotPath('codex', 'acct:1')).not.toBe(vault.snapshotPath('codex', 'acct/1'));
+
+    // 2. Ciphertext copied from acct-a to acct-b MUST fail AAD verification
+    await vault.saveSecret('claude', 'acct-a', '{"secret":"A"}');
+    await vault.saveSecret('claude', 'acct-b', '{"secret":"B"}');
+    const rawA = await fsp.readFile(vault.snapshotPath('claude', 'acct-a'), 'utf8');
+    await fsp.writeFile(vault.snapshotPath('claude', 'acct-b'), rawA, 'utf8');
+    await expect(vault.loadSecret('claude', 'acct-b')).rejects.toThrow();
+
+    // 3. Invalid provider / traversal rejected
+    expect(() => vault.snapshotPath('../escape', 'acct-1')).toThrow();
+    await expect(vault.saveSecret('../escape', 'acct-1', 'x')).rejects.toThrow();
+
+    // 4. Backward compatibility: legacy v1 file loads cleanly and upgrades to v2 on save
+    const legacyPath = vault.legacySnapshotPath('antigravity', 'acct_legacy_v1');
+    await fsp.mkdir(path.dirname(legacyPath), { recursive: true });
+    const legacyCipher = await vault.seal('{"legacy":true}');
+    await fsp.writeFile(legacyPath, `${legacyCipher}\n`, 'utf8');
+
+    expect(await vault.loadSecret('antigravity', 'acct_legacy_v1')).toBe('{"legacy":true}');
+    expect(expectedVaultFilenames('antigravity', 'acct_legacy_v1')).toContain(path.basename(legacyPath));
+
+    await vault.saveSecret('antigravity', 'acct_legacy_v1', '{"upgraded":true}');
+    expect(await vault.loadSecret('antigravity', 'acct_legacy_v1')).toBe('{"upgraded":true}');
+    expect(fs.existsSync(legacyPath)).toBe(false);
+    expect(fs.existsSync(vault.snapshotPath('antigravity', 'acct_legacy_v1'))).toBe(true);
   });
 
   it('encrypts and decrypts passphrase export bundles', () => {
@@ -55,5 +94,33 @@ describe('EncryptedVault & RollingBackupStore', () => {
     }
     const kept = await backups.listKind('registry');
     expect(kept.length).toBe(5);
+  });
+
+  it('retains the 5 newest backups even with 12 snapshots inside the same UTC second and rejects unsafe kind', async () => {
+    const dir = path.join(getAccswHome(), 'backup-same-second');
+    const backups = new RollingBackupStore(path.join(dir, 'backups'), 5);
+
+    await expect(backups.snapshot('../escape', 'bad')).rejects.toThrow(/Invalid backup kind/);
+    await expect(backups.listKind('../escape')).rejects.toThrow(/Invalid backup kind/);
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-06T12:34:56.000Z'));
+      for (let i = 0; i < 12; i++) {
+        await backups.snapshot('registry', `payload-${i}`);
+      }
+      const kept = await backups.listKind('registry');
+      expect(kept).toEqual([
+        'registry-20261206-123456.11.bak',
+        'registry-20261206-123456.10.bak',
+        'registry-20261206-123456.9.bak',
+        'registry-20261206-123456.8.bak',
+        'registry-20261206-123456.7.bak',
+      ]);
+      const newestContent = await fsp.readFile(path.join(dir, 'backups', kept[0]!), 'utf8');
+      expect(newestContent).toBe('payload-11');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -77,13 +77,42 @@ export function addAllowedTestRoot(root: string): void {
   }
 }
 
+function resolveRealTarget(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const trailing: string[] = [];
+  let cursor = abs;
+
+  while (true) {
+    try {
+      const realAncestor = fs.realpathSync(cursor);
+      return trailing.length > 0 ? path.join(realAncestor, ...trailing.reverse()) : realAncestor;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return abs;
+      }
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 export function assertPathSafeToWrite(targetPath: unknown, operation: string): void {
   if (!installed) return;
   if (typeof targetPath !== 'string' && !(targetPath instanceof URL)) return;
   const strPath = targetPath instanceof URL ? targetPath.pathname : targetPath;
   if (!strPath) return;
 
-  if (allowedRoots.some((root) => isWithinOrEqual(strPath, root))) {
+  const realPath = resolveRealTarget(strPath);
+  const realProtected = protectedRoots.some((root) => isWithinOrEqual(realPath, root));
+  const realAllowed = allowedRoots.some((root) => isWithinOrEqual(realPath, root));
+
+  if (realProtected && !realAllowed) {
+    throw new RealStoreWriteBlockedError(realPath, operation);
+  }
+
+  const lexicalAllowed = allowedRoots.some((root) => isWithinOrEqual(strPath, root));
+  if (lexicalAllowed && (realAllowed || !realProtected)) {
     return;
   }
 

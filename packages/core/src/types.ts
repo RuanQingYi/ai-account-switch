@@ -142,6 +142,7 @@ export interface RegistrySettings {
   claudeHeaderProbe: boolean;
   claudeFableProbe: boolean;
   claudeShareHistory: boolean;
+  agyShareHistory: boolean;
 }
 
 export interface ProviderState {

@@ -10,6 +10,7 @@ import {
   type ProviderId,
   type SwitchStrategy,
   displayAlias,
+  expectedVaultFilenames,
   normalizeProviderId,
 } from '@accsw/core';
 import {
@@ -658,7 +659,9 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           } else if (provider === 'codex') {
             process.exitCode = await manager.codex.launchSession(acc, payload, args);
           } else {
-            process.exitCode = await manager.antigravity.launchSession(acc, payload, args);
+            process.exitCode = await manager.antigravity.launchSession(acc, payload, args, {
+              shareHistory: opts.shareHistory ?? reg.settings.agyShareHistory,
+            });
           }
         },
       ),
@@ -1278,7 +1281,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           const valid = new Set(
             reg.accounts
               .filter((a) => a.provider === pid)
-              .map((a) => `${a.id.replace(/[^a-zA-Z0-9._-]/g, '_')}.enc`),
+              .flatMap((a) => expectedVaultFilenames(a.provider, a.id)),
           );
           for (const file of entries) {
             if (!valid.has(file)) {

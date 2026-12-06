@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { OsSecurityBackend } from '@accsw/core';
-import { findRunningAgyDesktopPids, getAgyDesktopConfigDir } from '../antigravity/desktop.js';
+import { type OsSecurityBackend, getLocksDir } from '@accsw/core';
+import { getAgyDesktopConfigDir, inspectRunningAgyDesktopPids } from '../antigravity/desktop.js';
 import {
   getAgyCliTokenFilePath,
   readLiveAgyCredential,
@@ -17,7 +18,7 @@ const execFileAsync = promisify(execFile);
 
 export interface DoctorCheck {
   id: string;
-  category: 'cli' | 'storage' | 'security' | 'network' | 'legacy';
+  category: 'cli' | 'storage' | 'security' | 'network' | 'legacy' | 'recovery';
   label: string;
   status: 'ok' | 'warn' | 'missing' | 'error';
   detail: string;
@@ -120,16 +121,58 @@ export async function runDoctor(
   // Antigravity live store & drift & Desktop
   const agyTokenPath = getAgyCliTokenFilePath();
   const agyLive = await readLiveAgyCredential(osSecurity).catch(() => null);
-  const agyPids = await findRunningAgyDesktopPids();
+  const agyProc = await inspectRunningAgyDesktopPids();
+  const desktopStatusText = !fs.existsSync(getAgyDesktopConfigDir())
+    ? 'not detected'
+    : !agyProc.verified
+      ? `process check unverified (${agyProc.error ?? 'unknown error'})`
+      : agyProc.pids.length > 0
+        ? `running (${agyProc.pids.length} proc)`
+        : 'stopped';
   checks.push({
     id: 'store-agy',
     category: 'storage',
     label: 'Antigravity Live Store',
-    status: agyLive?.driftDetected ? 'warn' : agyLive ? 'ok' : 'warn',
+    status: agyLive?.driftDetected || !agyProc.verified ? 'warn' : agyLive ? 'ok' : 'warn',
     detail: agyLive
-      ? `Active ${agyLive.parsed.email ?? agyLive.parsed.accountId} via ${agyLive.source}${agyLive.driftDetected ? ' (DRIFT between keyring and file mirror!)' : ''}; Desktop ${fs.existsSync(getAgyDesktopConfigDir()) ? (agyPids.length > 0 ? `running (${agyPids.length} proc)` : 'stopped') : 'not detected'} (${agyTokenPath})`
+      ? `Active ${agyLive.parsed.email ?? agyLive.parsed.accountId} via ${agyLive.source}${agyLive.driftDetected ? ' (DRIFT between keyring and file mirror!)' : ''}; Desktop ${desktopStatusText} (${agyTokenPath})`
       : `No active credential at ${agyTokenPath}`,
   });
+
+  // Pending switch transaction journals (crash recovery check)
+  const locksDir = getLocksDir(home);
+  const lockEntries = await fsp.readdir(locksDir).catch(() => []);
+  for (const name of lockEntries) {
+    if (!/^tx-[a-z0-9_-]+\.json$/i.test(name)) continue;
+    const full = path.join(locksDir, name);
+    const raw = await fsp.readFile(full, 'utf8').catch(() => null);
+    let providerLabel = name.replace(/^tx-|\.json$/gi, '');
+    let status: DoctorCheck['status'] = 'warn';
+    let detail = `Interrupted switch transaction journal found at ${full}. Run "accsw status" and re-run "accsw switch ${providerLabel} <account> --force" to reconcile.`;
+    if (raw) {
+      try {
+        const tx = JSON.parse(raw) as {
+          provider?: string;
+          toAccountId?: string;
+          phase?: string;
+          startedAt?: string;
+          error?: string;
+        };
+        if (tx.provider) providerLabel = tx.provider;
+        if (tx.phase === 'needs_recovery') status = 'error';
+        detail = `Interrupted switch (${tx.phase ?? 'unknown'}) to ${tx.toAccountId ?? 'unknown'} started at ${tx.startedAt ?? 'unknown'}${tx.error ? ` (${tx.error})` : ''}. Re-run "accsw switch ${providerLabel} <account> --force" to recover.`;
+      } catch {
+        status = 'error';
+      }
+    }
+    checks.push({
+      id: `recovery-tx-${providerLabel}`,
+      category: 'recovery',
+      label: `Pending Switch Transaction (${providerLabel})`,
+      status,
+      detail,
+    });
+  }
 
   // System proxy probe
   const proxy = await osSecurity.getSystemProxy('https://chatgpt.com').catch(() => null);

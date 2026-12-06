@@ -18,7 +18,7 @@ export const CURRENT_REGISTRY_SCHEMA_VERSION = 1;
 
 const ProviderIdSchema = z.enum(['claude', 'codex', 'antigravity']);
 
-const AccountRecordSchema = z.object({
+export const AccountRecordSchema = z.object({
   id: z.string().min(1),
   provider: ProviderIdSchema,
   slot: z.number().int().positive(),
@@ -84,6 +84,7 @@ const RegistrySettingsSchema = z.object({
   claudeHeaderProbe: z.boolean().default(false),
   claudeFableProbe: z.boolean().default(false),
   claudeShareHistory: z.boolean().default(true),
+  agyShareHistory: z.boolean().default(true),
 });
 
 const ProviderStateSchema = z.object({
@@ -117,6 +118,7 @@ const RegistryDataSchema = z.object({
     claudeHeaderProbe: false,
     claudeFableProbe: false,
     claudeShareHistory: true,
+    agyShareHistory: true,
   }),
 });
 
@@ -145,6 +147,7 @@ export function createDefaultRegistry(): RegistryData {
       claudeHeaderProbe: false,
       claudeFableProbe: false,
       claudeShareHistory: true,
+      agyShareHistory: true,
     },
   };
 }
@@ -529,6 +532,9 @@ export class RegistryStore {
         break;
       case 'claudeShareHistory':
         s.claudeShareHistory = rawValue === undefined ? true : parseBool(rawValue);
+        break;
+      case 'agyShareHistory':
+        s.agyShareHistory = rawValue === undefined ? true : parseBool(rawValue);
         break;
       case 'autoswitch.threshold':
         s.autoswitch.threshold = rawValue === undefined ? 90 : parseNum(rawValue, 50, 99.9);

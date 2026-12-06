@@ -17,8 +17,8 @@ import {
 } from '@accsw/core';
 import type { CaptureOptions, ProviderAdapter, SwitchOptions, UsageFetchOptions } from '../index.js';
 import {
-  findRunningAgyDesktopPids,
   getAgyDesktopConfigDir,
+  inspectRunningAgyDesktopPids,
   launchAgyDesktopDetached,
   readDesktopLastLoginEmail,
   restoreAgyDesktopProfile,
@@ -39,6 +39,7 @@ import {
   normalizeAgyAuthCode,
 } from './oauth.js';
 import {
+  type ParsedAgyCredential,
   parseAgyCredential,
   readLiveAgyCredential,
   writeLiveAgyCredential,
@@ -55,26 +56,134 @@ export interface AgyDriftInfo {
   expectedEmail?: string;
 }
 
+function isRealAgyEmail(email?: string): boolean {
+  const norm = (email ?? '').trim().toLowerCase();
+  return Boolean(norm) && !norm.endsWith('@google.local');
+}
+
+function sameAgyScope(
+  a: Pick<AccountRecord, 'authMethod' | 'externalIds'>,
+  b: Pick<AccountRecord, 'authMethod' | 'externalIds'>,
+): boolean {
+  return (
+    a.authMethod === b.authMethod &&
+    (a.externalIds.projectId ?? '').trim() === (b.externalIds.projectId ?? '').trim()
+  );
+}
+
+export function verifyAntigravityCredentialMatchesAccount(
+  parsed: ParsedAgyCredential,
+  account: AccountRecord,
+): { ok: true } | { ok: false; reason: string } {
+  if (parsed.authMethod !== account.authMethod) {
+    return { ok: false, reason: 'auth_method_mismatch' };
+  }
+
+  const parsedProj = (parsed.projectId ?? '').trim();
+  const accProj = (account.externalIds.projectId ?? '').trim();
+  if (parsedProj && accProj && parsedProj !== accProj) {
+    return { ok: false, reason: 'project_id_mismatch' };
+  }
+
+  const parsedSub = parsed.sub?.trim();
+  const accSub = account.externalIds.sub?.trim();
+  if (parsedSub && accSub) {
+    if (parsedSub !== accSub) {
+      return { ok: false, reason: 'sub_mismatch' };
+    }
+    return { ok: true };
+  }
+
+  if (parsed.accountId === account.id) {
+    return { ok: true };
+  }
+
+  if (
+    isRealAgyEmail(parsed.email) &&
+    isRealAgyEmail(account.email) &&
+    parsed.email!.trim().toLowerCase() === account.email.trim().toLowerCase()
+  ) {
+    return { ok: true };
+  }
+
+  return { ok: false, reason: 'identity_mismatch' };
+}
+
 export function findMatchingAntigravityAccount(
   existing: AccountRecord[],
   incoming: Pick<AccountRecord, 'id' | 'email' | 'authMethod' | 'externalIds'>,
 ): AccountRecord | undefined {
   const agyAccounts = existing.filter((a) => a.provider === 'antigravity');
-  const byId = agyAccounts.find((a) => a.id === incoming.id);
-  if (byId) return byId;
-
-  const incomingProject = (incoming.externalIds.projectId ?? '').trim();
   const incomingSub = incoming.externalIds.sub?.trim();
   const incomingEmail = incoming.email.trim().toLowerCase();
-  const hasRealEmail = Boolean(incomingEmail) && !incomingEmail.endsWith('@google.local');
 
-  return agyAccounts.find((a) => {
-    if (a.authMethod !== incoming.authMethod) return false;
-    if ((a.externalIds.projectId ?? '').trim() !== incomingProject) return false;
-    if (incomingSub && a.externalIds.sub?.trim() === incomingSub) return true;
-    if (hasRealEmail && a.email.trim().toLowerCase() === incomingEmail) return true;
-    return false;
-  });
+  // Step A: explicit id match must also match scope and not conflict on Google sub
+  const byId = agyAccounts.find((a) => a.id === incoming.id);
+  if (byId) {
+    if (!sameAgyScope(byId, incoming)) {
+      throw new AccswError(
+        'state_conflict',
+        `Antigravity account ${incoming.id} conflicts on authMethod/projectId scope`,
+      );
+    }
+    const existingSub = byId.externalIds.sub?.trim();
+    if (incomingSub && existingSub && incomingSub !== existingSub) {
+      throw new AccswError(
+        'state_conflict',
+        `Antigravity account ${incoming.id} belongs to a different Google subject (sub)`,
+      );
+    }
+    return byId;
+  }
+
+  // Pass 1: strong Google subject (sub) match within the same scope
+  if (incomingSub) {
+    const subMatches = agyAccounts.filter(
+      (a) => sameAgyScope(a, incoming) && a.externalIds.sub?.trim() === incomingSub,
+    );
+    if (subMatches.length > 1) {
+      throw new AccswError(
+        'state_conflict',
+        `Multiple Antigravity accounts share Google subject (${incomingSub}); deduplicate before updating.`,
+      );
+    }
+    if (subMatches.length === 1) {
+      return subMatches[0];
+    }
+  }
+
+  // Pass 2: fallback to non-synthetic email match within the same scope
+  if (isRealAgyEmail(incomingEmail)) {
+    const emailMatches = agyAccounts.filter(
+      (a) =>
+        sameAgyScope(a, incoming) &&
+        isRealAgyEmail(a.email) &&
+        a.email.trim().toLowerCase() === incomingEmail,
+    );
+    if (incomingSub) {
+      const subConflict = emailMatches.find((a) => {
+        const sub = a.externalIds.sub?.trim();
+        return Boolean(sub) && sub !== incomingSub;
+      });
+      if (subConflict) {
+        throw new AccswError(
+          'state_conflict',
+          `Email ${incomingEmail} is already linked to a different Google subject (sub) in registry`,
+        );
+      }
+    }
+    if (emailMatches.length > 1) {
+      throw new AccswError(
+        'state_conflict',
+        `Multiple Antigravity accounts share email ${incomingEmail}; deduplicate before updating.`,
+      );
+    }
+    if (emailMatches.length === 1) {
+      return emailMatches[0];
+    }
+  }
+
+  return undefined;
 }
 
 export class AntigravityAdapter implements ProviderAdapter {
@@ -91,10 +200,8 @@ export class AntigravityAdapter implements ProviderAdapter {
     try {
       const live = await readLiveAgyCredential(this.osSecurity);
       if (expected) {
-        const emailMatches =
-          Boolean(live.parsed.email) &&
-          live.parsed.email!.toLowerCase() === expected.email.toLowerCase();
-        if (live.parsed.accountId !== expected.id && !emailMatches) {
+        const match = verifyAntigravityCredentialMatchesAccount(live.parsed, expected);
+        if (!match.ok) {
           return {
             driftDetected: true,
             source: live.source,
@@ -181,7 +288,9 @@ export class AntigravityAdapter implements ProviderAdapter {
     if (target !== 'cli' && fs.existsSync(getAgyDesktopConfigDir())) {
       const desktopEmail = await readDesktopLastLoginEmail();
       if (!desktopEmail || !parsed.email || desktopEmail === parsed.email) {
-        hasDesktop = await snapshotAgyDesktopProfile(this.home, canonicalId);
+        hasDesktop = await snapshotAgyDesktopProfile(this.home, canonicalId, {
+          osSecurity: this.osSecurity,
+        });
         await claimOrMintAccountUuid(
           this.home,
           canonicalId,
@@ -327,6 +436,8 @@ export class AntigravityAdapter implements ProviderAdapter {
     targetPayloadSerialized: string,
     opts: SwitchOptions & {
       allKnownAccountIds?: string[];
+      fromAccount?: AccountRecord;
+      inspectDesktopPids?: () => Promise<{ pids: number[]; verified: boolean; error?: string }>;
       saveOutgoing?: (livePayloadSerialized: string, fingerprint: string | null) => Promise<void>;
     },
   ): Promise<SwitchResult> {
@@ -335,23 +446,56 @@ export class AntigravityAdapter implements ProviderAdapter {
     const warnings: string[] = [];
     const knownIds = opts.allKnownAccountIds ?? [target.id];
 
-    const targetEmailMatches =
-      Boolean(parsedTarget.email) &&
-      parsedTarget.email!.toLowerCase() === target.email.toLowerCase();
-    if (parsedTarget.accountId !== target.id && !targetEmailMatches) {
-      warnings.push(
-        `Stored vault credential for ${target.email} belongs to ${parsedTarget.email ?? parsedTarget.accountId}; re-login this account to repair.`,
+    // Fail-closed identity verification: never write mismatched payload even with --force
+    const targetMatch = verifyAntigravityCredentialMatchesAccount(parsedTarget, target);
+    if (!targetMatch.ok) {
+      throw new AccswError(
+        'state_conflict',
+        `Stored Antigravity credential for ${target.email} does not match account identity (${targetMatch.reason}).`,
+        {
+          hint: 'Re-authenticate this account with "accsw login agy" or remove and re-add it.',
+        },
       );
+    }
+
+    // For desktop-only switches, check running Desktop state BEFORE mutating live storage
+    const desktopConfigExists = fs.existsSync(getAgyDesktopConfigDir());
+    const desktopInspector = opts.inspectDesktopPids ?? inspectRunningAgyDesktopPids;
+    let desktopCheck: { pids: number[]; verified: boolean; error?: string } | null = null;
+    if (targetMode === 'desktop' && desktopConfigExists) {
+      desktopCheck = await desktopInspector();
+      if (!desktopCheck.verified) {
+        throw new AccswError(
+          'state_conflict',
+          `Could not verify whether Antigravity Desktop is running (${desktopCheck.error ?? 'process check failed'}); refusing to overwrite Desktop profile.`,
+        );
+      }
+      if (desktopCheck.pids.length > 0 && !opts.relaunch && !opts.closeDesktop) {
+        return {
+          provider: 'antigravity',
+          switched: false,
+          fromAccountId: opts.fromAccountId,
+          toAccountId: target.id,
+          toLabel: accountDisplayLabel(target),
+          impact: 'relaunch_desktop',
+          reason: 'desktop_running_deferred',
+          warnings: [
+            'Antigravity Desktop is currently running; close it or re-run with --relaunch / --close-desktop to switch Desktop profile.',
+          ],
+        };
+      }
     }
 
     if (!opts.force && opts.saveOutgoing && opts.fromAccountId) {
       const live = await readLiveAgyCredential(this.osSecurity).catch(() => null);
       const outgoingMatches =
         live &&
-        (live.parsed.accountId === opts.fromAccountId ||
-          (Boolean(opts.fromAccountEmail) &&
-            Boolean(live.parsed.email) &&
-            live.parsed.email!.toLowerCase() === opts.fromAccountEmail!.toLowerCase()));
+        (opts.fromAccount
+          ? verifyAntigravityCredentialMatchesAccount(live.parsed, opts.fromAccount).ok
+          : live.parsed.accountId === opts.fromAccountId ||
+            (Boolean(opts.fromAccountEmail) &&
+              isRealAgyEmail(live.parsed.email) &&
+              live.parsed.email!.toLowerCase() === opts.fromAccountEmail!.toLowerCase()));
       if (outgoingMatches) {
         await opts.saveOutgoing(live.parsed.rawJson, live.parsed.fingerprint);
       } else if (live) {
@@ -361,14 +505,32 @@ export class AntigravityAdapter implements ProviderAdapter {
       }
     }
 
-    const writeRes = await writeLiveAgyCredential(
-      this.osSecurity,
-      parsedTarget.rawJson,
-      targetMode,
-    );
-    warnings.push(...writeRes.warnings);
-
     if (targetMode !== 'desktop') {
+      const writeRes = await writeLiveAgyCredential(
+        this.osSecurity,
+        parsedTarget.rawJson,
+        targetMode,
+      );
+      warnings.push(...writeRes.warnings);
+
+      // Post-write readback verification
+      const verifiedLive = await readLiveAgyCredential(this.osSecurity).catch(() => null);
+      if (!verifiedLive) {
+        throw new AccswError(
+          'credential_write_failed',
+          'Live Antigravity credential verification failed: credential could not be read back after write.',
+        );
+      }
+      const verifiedMatch = verifyAntigravityCredentialMatchesAccount(verifiedLive.parsed, target);
+      const expectedToken = parsedTarget.tokenFile.token.access_token;
+      const actualToken = verifiedLive.parsed.tokenFile.token.access_token;
+      if (!verifiedMatch.ok || (expectedToken && actualToken !== expectedToken)) {
+        throw new AccswError(
+          'credential_write_failed',
+          `Live Antigravity credential verification failed after write (${verifiedMatch.ok ? 'token_mismatch' : verifiedMatch.reason}).`,
+        );
+      }
+
       await restoreAccountUuid(
         this.home,
         target.id,
@@ -378,29 +540,57 @@ export class AntigravityAdapter implements ProviderAdapter {
       );
     }
 
-    let impact: SwitchResult['impact'] = 'restart_cli';
-    if (targetMode !== 'cli' && fs.existsSync(getAgyDesktopConfigDir())) {
-      const runningPids = await findRunningAgyDesktopPids();
-      if (runningPids.length > 0 && !opts.relaunch && !opts.closeDesktop) {
+    let impact: SwitchResult['impact'] = targetMode === 'desktop' ? 'relaunch_desktop' : 'restart_cli';
+    if (targetMode !== 'cli' && desktopConfigExists) {
+      const procCheck = desktopCheck ?? (await desktopInspector());
+      if (!procCheck.verified) {
+        if (targetMode === 'desktop') {
+          throw new AccswError(
+            'state_conflict',
+            `Could not verify whether Antigravity Desktop is running (${procCheck.error ?? 'process check failed'}); Desktop profile was not modified.`,
+          );
+        }
+        impact = 'relaunch_desktop';
+        warnings.push(
+          'Could not verify Antigravity Desktop process state; CLI switched, Desktop profile swap skipped.',
+        );
+      } else if (procCheck.pids.length > 0 && !opts.relaunch && !opts.closeDesktop) {
         impact = 'relaunch_desktop';
         warnings.push(
           'Antigravity Desktop is currently running; CLI switched, Desktop profile swap deferred. Re-run with --relaunch to apply safely.',
         );
       } else {
-        if (runningPids.length > 0) {
-          await terminateAgyDesktopGracefully(runningPids);
+        let canModifyDesktop = true;
+        if (procCheck.pids.length > 0) {
+          const closed = await terminateAgyDesktopGracefully(procCheck.pids);
+          if (!closed) {
+            if (targetMode === 'desktop') {
+              throw new AccswError(
+                'state_conflict',
+                'Failed to close Antigravity Desktop cleanly; Desktop profile was not modified.',
+              );
+            }
+            canModifyDesktop = false;
+            impact = 'relaunch_desktop';
+            warnings.push(
+              'Failed to close Antigravity Desktop cleanly; CLI switched, Desktop profile swap skipped.',
+            );
+          }
         }
-        await restoreAgyDesktopProfile({
-          home: this.home,
-          accountId: target.id,
-          email: target.email,
-          isGcp: parsedTarget.authMethod === 'gcp',
-          allAccountIds: knownIds,
-        });
-        if (opts.relaunch && !opts.closeDesktop) {
-          const relaunched = launchAgyDesktopDetached();
-          if (!relaunched) {
-            warnings.push('Could not locate Antigravity Desktop binary to relaunch.');
+        if (canModifyDesktop) {
+          await restoreAgyDesktopProfile({
+            home: this.home,
+            accountId: target.id,
+            email: target.email,
+            isGcp: parsedTarget.authMethod === 'gcp',
+            allAccountIds: knownIds,
+            osSecurity: this.osSecurity,
+          });
+          if (opts.relaunch && !opts.closeDesktop) {
+            const relaunched = launchAgyDesktopDetached();
+            if (!relaunched) {
+              warnings.push('Could not locate Antigravity Desktop binary to relaunch.');
+            }
           }
         }
       }
@@ -451,12 +641,9 @@ export class AntigravityAdapter implements ProviderAdapter {
     vaultPayloadSerialized: string,
   ): Promise<string | null> {
     const live = await readLiveAgyCredential(this.osSecurity).catch(() => null);
-    const matchesAccount =
-      live &&
-      (live.parsed.accountId === account.id ||
-        (Boolean(live.parsed.email) &&
-          live.parsed.email!.toLowerCase() === account.email.toLowerCase()));
-    if (!matchesAccount) return null;
+    if (!live || !verifyAntigravityCredentialMatchesAccount(live.parsed, account).ok) {
+      return null;
+    }
     const vaultParsed = parseAgyCredential(vaultPayloadSerialized);
     const liveTok = live.parsed.tokenFile.token;
     const vaultTok = vaultParsed.tokenFile.token;
@@ -469,11 +656,17 @@ export class AntigravityAdapter implements ProviderAdapter {
     return live.parsed.rawJson;
   }
 
-  async launchSession(account: AccountRecord, payloadSerialized: string, args: string[]): Promise<number> {
+  async launchSession(
+    account: AccountRecord,
+    payloadSerialized: string,
+    args: string[],
+    opts?: { shareHistory?: boolean },
+  ): Promise<number> {
     const sessionHome = await prepareAgySessionDir({
       home: this.home,
       accountId: account.id,
       payloadSerialized,
+      shareHistory: opts?.shareHistory,
     });
 
     const exe = (await findAgyBinary()) ?? 'agy';
@@ -512,6 +705,7 @@ export async function prepareAgySessionDir(opts: {
   accountId: string;
   payloadSerialized: string;
   realHome?: string;
+  shareHistory?: boolean;
 }): Promise<string> {
   const safeId = opts.accountId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const sessionHome = path.join(getSessionsDir(opts.home), 'antigravity', safeId);
@@ -520,18 +714,36 @@ export async function prepareAgySessionDir(opts: {
   await ensurePrivateDir(cliDir);
   await atomicWriteFile(path.join(cliDir, 'antigravity-oauth-token'), `${opts.payloadSerialized}\n`, 0o600);
 
-  // Preserve global rules/skills/plugins, conversation brain, and conversation DBs while keeping the oauth token strictly isolated.
   const sourceHome = opts.realHome ?? os.homedir();
   const linkType = process.platform === 'win32' ? 'junction' : 'dir';
-  const pairs: ReadonlyArray<readonly [string, string]> = [
-    [path.join(sourceHome, '.gemini', 'config'), path.join(geminiDir, 'config')],
+  const shareHistory = opts.shareHistory !== false;
+
+  // Always preserve global rules/skills/plugins (.gemini/config) while keeping the oauth token strictly isolated.
+  const configSrc = path.join(sourceHome, '.gemini', 'config');
+  const configDst = path.join(geminiDir, 'config');
+  if (path.resolve(configSrc) !== path.resolve(configDst) && fs.existsSync(configSrc) && !fs.existsSync(configDst)) {
+    await fsp.symlink(configSrc, configDst, linkType).catch(() => {});
+  }
+
+  const historyPairs: ReadonlyArray<readonly [string, string]> = [
     [path.join(sourceHome, '.gemini', 'antigravity-cli', 'brain'), path.join(cliDir, 'brain')],
     [path.join(sourceHome, '.gemini', 'antigravity-cli', 'conversations'), path.join(cliDir, 'conversations')],
   ];
-  for (const [src, dst] of pairs) {
-    if (path.resolve(src) !== path.resolve(dst) && fs.existsSync(src) && !fs.existsSync(dst)) {
-      await fsp.symlink(src, dst, linkType).catch(() => {});
+
+  for (const [src, dst] of historyPairs) {
+    if (shareHistory) {
+      if (path.resolve(src) !== path.resolve(dst) && fs.existsSync(src) && !fs.existsSync(dst)) {
+        await fsp.symlink(src, dst, linkType).catch(() => {});
+      }
+    } else {
+      // Strictly isolate brain & conversations: safely unlink only an existing symlink/junction (never remove real target data)
+      const st = await fsp.lstat(dst).catch(() => null);
+      if (st?.isSymbolicLink()) {
+        await fsp.unlink(dst);
+      }
+      await ensurePrivateDir(dst);
     }
   }
+
   return sessionHome;
 }

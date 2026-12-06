@@ -1,0 +1,173 @@
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { MemoryOsSecurityBackend, getAccswHome } from '../../packages/core/src/index.js';
+import {
+  AccountSwitchManager,
+  getSwitchTxJournalPath,
+  runDoctor,
+} from '../../packages/providers/src/index.js';
+
+describe('AccountSwitchManager hardening (H02, H04, H07)', () => {
+  it('H02/H04: does not update activeAccountId when adapter returns switched=false, preflights presets atomically, and surfaces pending tx journals in doctor', async () => {
+    const home = path.join(getAccswHome(), 'mgr-h04-test');
+    const sec = new MemoryOsSecurityBackend();
+    const mgr = new AccountSwitchManager({ home, osSecurity: sec });
+
+    await mgr.registry.mutate((reg) => {
+      mgr.registry.upsertAccount(reg, {
+        id: 'cc_1',
+        provider: 'claude',
+        slot: 1,
+        email: 'c1@example.com',
+        authMethod: 'api_key',
+        externalIds: {},
+        addedAt: '2026-12-01T00:00:00Z',
+      });
+      mgr.registry.upsertAccount(reg, {
+        id: 'cc_2',
+        provider: 'claude',
+        slot: 2,
+        email: 'c2@example.com',
+        authMethod: 'api_key',
+        externalIds: {},
+        addedAt: '2026-12-01T00:00:00Z',
+      });
+      mgr.registry.upsertAccount(reg, {
+        id: 'cx_1',
+        provider: 'codex',
+        slot: 1,
+        email: 'x1@example.com',
+        authMethod: 'api_key',
+        externalIds: {},
+        addedAt: '2026-12-01T00:00:00Z',
+      });
+      mgr.registry.setActiveAccount(reg, 'claude', 'cc_1');
+      mgr.registry.upsertPreset(reg, {
+        name: 'broken-preset',
+        targets: {
+          claude: 'cc_2',
+          codex: 'cx_1', // secret intentionally missing
+        },
+      });
+    });
+
+    await mgr.vault.saveSecret(
+      'claude',
+      'cc_1',
+      JSON.stringify({ credentialsRaw: 'sk-ant-api03-111111111111' }),
+    );
+    await mgr.vault.saveSecret(
+      'claude',
+      'cc_2',
+      JSON.stringify({ credentialsRaw: 'sk-ant-api03-222222222222' }),
+    );
+
+    // 1. applyPreset MUST fail preflight BEFORE switching claude to cc_2
+    await expect(mgr.applyPreset('broken-preset')).rejects.toThrow(/preflight failed/i);
+    const afterPresetReg = await mgr.registry.load();
+    expect(afterPresetReg.providers.claude.activeAccountId).toBe('cc_1');
+
+    // 2. switchAccount MUST NOT update activeAccountId when adapter returns switched: false
+    const spy = vi.spyOn(mgr.claude, 'switchToAccount').mockResolvedValueOnce({
+      provider: 'claude',
+      switched: false,
+      fromAccountId: 'cc_1',
+      toAccountId: 'cc_2',
+      toLabel: 'c2@example.com',
+      impact: 'hot',
+      reason: 'deferred_by_adapter',
+      warnings: [],
+    });
+    const res = await mgr.switchAccount('claude', 'cc_2');
+    expect(res.switched).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(1);
+    const afterDeferredReg = await mgr.registry.load();
+    expect(afterDeferredReg.providers.claude.activeAccountId).toBe('cc_1');
+
+    // 3. Pending tx journal is surfaced by runDoctor
+    const txPath = getSwitchTxJournalPath(home, 'claude');
+    await fsp.mkdir(path.dirname(txPath), { recursive: true });
+    await fsp.writeFile(
+      txPath,
+      JSON.stringify({
+        txId: 'tx-test-1',
+        provider: 'claude',
+        fromAccountId: 'cc_1',
+        toAccountId: 'cc_2',
+        phase: 'needs_recovery',
+        startedAt: '2026-12-06T00:00:00Z',
+        error: 'simulated crash',
+      }),
+      'utf8',
+    );
+    const report = await runDoctor(home, sec);
+    const txCheck = report.checks.find((c) => c.id === 'recovery-tx-claude');
+    expect(txCheck).toBeDefined();
+    expect(txCheck?.category).toBe('recovery');
+    expect(txCheck?.status).toBe('error');
+    expect(txCheck?.detail).toContain('needs_recovery');
+  });
+
+  it('H07: importBundle validates all entries before mutating anything and rejects duplicates or oversized payloads', async () => {
+    const home = path.join(getAccswHome(), 'mgr-h07-test');
+    const mgr = new AccountSwitchManager({ home, osSecurity: new MemoryOsSecurityBackend() });
+
+    const validClaudeEntry = {
+      account: {
+        id: 'cc_good',
+        provider: 'claude' as const,
+        slot: 1,
+        email: 'good@example.com',
+        authMethod: 'api_key',
+        externalIds: {},
+        addedAt: '2026-12-01T00:00:00Z',
+      },
+      secret: JSON.stringify({ credentialsRaw: 'sk-ant-api03-validkey1234' }),
+    };
+
+    const badLastEntry = {
+      account: {
+        id: 'cx_bad',
+        provider: 'codex' as const,
+        slot: 1,
+        email: 'bad@example.com',
+        authMethod: 'chatgpt',
+        externalIds: {},
+        addedAt: '2026-12-01T00:00:00Z',
+      },
+      secret: 'not-valid-codex-json',
+    };
+
+    // Invalid last entry -> ZERO accounts or secrets written
+    await expect(
+      mgr.importBundle({
+        rawContent: JSON.stringify({ version: 1, entries: [validClaudeEntry, badLastEntry] }),
+      }),
+    ).rejects.toThrow();
+
+    const regAfterBad = await mgr.registry.load();
+    expect(regAfterBad.accounts).toHaveLength(0);
+    expect(await mgr.vault.loadSecret('claude', 'cc_good')).toBeNull();
+
+    // Duplicate entry inside bundle -> rejected with zero mutation
+    await expect(
+      mgr.importBundle({
+        rawContent: JSON.stringify({ version: 1, entries: [validClaudeEntry, validClaudeEntry] }),
+      }),
+    ).rejects.toThrow(/Duplicate account entry/i);
+    expect((await mgr.registry.load()).accounts).toHaveLength(0);
+
+    // Oversized (>10 MB) bundle rejected before JSON.parse
+    const huge = ' '.repeat(10 * 1024 * 1024 + 64);
+    await expect(mgr.importBundle({ rawContent: huge })).rejects.toThrow(/maximum allowed size/i);
+
+    // Valid bundle imports cleanly
+    const ok = await mgr.importBundle({
+      rawContent: JSON.stringify({ version: 1, entries: [validClaudeEntry] }),
+    });
+    expect(ok).toEqual({ imported: 1, skipped: 0 });
+    expect((await mgr.registry.load()).accounts).toHaveLength(1);
+    expect(await mgr.vault.loadSecret('claude', 'cc_good')).toBe(validClaudeEntry.secret);
+  });
+});
