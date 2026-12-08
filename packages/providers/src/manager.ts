@@ -8,6 +8,8 @@ import {
   type AccountRecord,
   AccountRecordSchema,
   type AutoSwitchEvent,
+  type AutoSwitchDecision,
+  type CandidateUsage,
   AutoSwitchStateStore,
   EncryptedVault,
   type HttpTransport,
@@ -75,6 +77,7 @@ import {
 } from './codex/daemon.js';
 import { CodexAdapter } from './codex/index.js';
 import type { CaptureOptions, ProviderAdapter, SwitchOptions } from './index-types.js';
+import { evaluateCodexPriority } from './control-center-priority.js';
 import {
   MutationCoordinator,
   type MutationGuard,
@@ -158,6 +161,7 @@ export interface LiveDriftInfo {
 }
 
 export interface ProviderOverview {
+  manualGlobalAccountId?: string | null;
   provider: ProviderId;
   displayName: string;
   activeAccountId?: string;
@@ -363,6 +367,7 @@ export class AccountSwitchManager {
         provider: pid,
         displayName: this.getAdapter(pid).displayName,
         activeAccountId: activeId,
+        manualGlobalAccountId: reg.providers[pid].manualGlobalAccountId ?? null,
         previousAccountId: reg.providers[pid].previousAccountId,
         accounts: rows,
       };
@@ -990,7 +995,9 @@ export class AccountSwitchManager {
     delete captured.account.quarantineReason;
 
     const saved = this.registry.upsertAccount(reg, captured.account);
-    this.registry.setActiveAccount(reg, provider, saved.id);
+    if (!reg.providers[provider].manualGlobalAccountId || reg.providers[provider].manualGlobalAccountId === saved.id) {
+      this.registry.setActiveAccount(reg, provider, saved.id);
+    }
     await this.vault.saveSecret(provider, saved.id, captured.payloadSerialized);
     await this.usageStore.invalidateCredential(
       provider,
@@ -1034,6 +1041,33 @@ export class AccountSwitchManager {
     });
   }
 
+  public async unpinGlobal(provider: ProviderId, expectedId: string): Promise<void> {
+    await this.coordinator.runExclusive(() => this.registry.mutate(reg => {
+      const state = reg.providers[provider];
+      if (state.manualGlobalAccountId && state.manualGlobalAccountId !== expectedId) {
+        throw new AccswError('usage', 'A different account holds the Global pin');
+      }
+      delete state.manualGlobalAccountId;
+    }));
+  }
+
+  private selectionCandidates(reg: RegistryData, provider: ProviderId): Promise<CandidateUsage[]> {
+    return Promise.all(this.registry.listAccounts(reg, provider).map(async account => ({
+      account, usage: await this.usageStore.getCached(provider, account.id),
+    })));
+  }
+
+  private async ownerDecision(
+    reg: RegistryData, provider: ProviderId, candidates: CandidateUsage[],
+  ): Promise<AutoSwitchDecision | null> {
+    if (reg.providers[provider].manualGlobalAccountId) {
+      return { action: 'no-switch', reason: 'manual_global_pin' };
+    }
+    return provider === 'codex'
+      ? evaluateCodexPriority(reg.settings.codexPriorityFile, candidates, reg.providers.codex.activeAccountId)
+      : null;
+  }
+
   public async switchAccount(
     provider: ProviderId,
     query?: string,
@@ -1066,33 +1100,44 @@ export class AccountSwitchManager {
 
       const reg = await this.registry.load();
       const activeId = reg.providers[provider].activeAccountId;
+      const pinned = reg.providers[provider].manualGlobalAccountId;
+      if (opts?.pinGlobal && !query) throw new AccswError('usage', 'Select an account to pin');
+      if (opts?.pinGlobal && opts.automatic) throw new AccswError('usage', 'An automatic switch cannot create a manual pin');
 
       let target: AccountRecord;
       if (query) {
         target = this.registry.resolveAccount(reg, provider, query);
+        if (opts?.automatic && provider === 'codex' && reg.settings.codexPriorityFile && !pinned) {
+          const policy = await this.ownerDecision(reg, provider, await this.selectionCandidates(reg, provider));
+          if (policy && target.id !== (policy.target?.id ?? activeId)) {
+            throw new AccswError('state_conflict', 'The priority policy no longer permits this automatic target');
+          }
+        }
       } else {
-        const ordered = this.registry.listAccounts(reg, provider);
-        const candidates = await Promise.all(
-          ordered.map(async (account) => ({
-            account,
-            usage: await this.usageStore.getCached(provider, account.id),
-          })),
-        );
-        const picked = selectManualSwitchTarget(
+        const candidates = await this.selectionCandidates(reg, provider);
+        const decision = await this.ownerDecision(reg, provider, candidates);
+        const picked = decision ? null : selectManualSwitchTarget(
           candidates,
           activeId,
           opts?.strategy ?? 'next-available',
           reg.settings.autoswitch,
         );
-        if (!picked) {
+        const selected = decision?.target ?? picked?.account;
+        if (decision && !selected && activeId) {
+          return { provider, switched: false, fromAccountId: activeId, toAccountId: activeId,
+            toLabel: accountDisplayLabel(this.registry.resolveAccount(reg, provider, activeId)),
+            impact: 'hot', reason: decision.reason, warnings: [] };
+        }
+        if (!selected) {
           throw new AccswError(
             'account_not_found',
             `No eligible ${provider} account available to switch to`,
           );
         }
-        target = picked.account;
+        target = selected;
       }
 
+      if (pinned && pinned !== target.id) throw new AccswError('usage', 'Release the manual Global pin before switching');
       let repairedDriftReason: string | undefined;
       if (target.id === activeId && !opts?.force) {
         if (provider === 'antigravity') {
@@ -1107,6 +1152,9 @@ export class AccountSwitchManager {
           }
         }
         if (!repairedDriftReason) {
+          if (opts?.pinGlobal && !pinned) {
+            await this.registry.mutate(draft => { draft.providers[provider].manualGlobalAccountId = target.id; });
+          }
           return {
             provider,
             switched: false,
@@ -1266,6 +1314,9 @@ export class AccountSwitchManager {
 
       try {
         if (repairedDriftReason) {
+          if (opts?.pinGlobal && !pinned) {
+            await this.registry.mutate(draft => { draft.providers[provider].manualGlobalAccountId = target.id; });
+          }
           result.reason = repairedDriftReason;
           result.warnings.unshift(
             `Live Antigravity credential had drifted (${repairedDriftReason}); re-synced ${accountDisplayLabel(target)} from vault.`,
@@ -1273,6 +1324,7 @@ export class AccountSwitchManager {
         } else {
           await this.registry.mutate((draft) => {
             this.registry.setActiveAccount(draft, provider, target.id);
+            if (opts?.pinGlobal) draft.providers[provider].manualGlobalAccountId = target.id;
           });
         }
       } catch (err) {
@@ -1303,17 +1355,23 @@ export class AccountSwitchManager {
     provider: ProviderId,
     opts?: SwitchOptions & { strategy?: SwitchStrategy; force?: boolean },
   ): Promise<SwitchResult> {
+    const initial = await this.registry.load();
+    await this.refreshProviderUsage(provider, initial, { offline: initial.settings.offlineMode });
+    return this.coordinator.runExclusive(() => this.rotateFromCachedUsage(provider, opts));
+  }
+
+  private async rotateFromCachedUsage(provider: ProviderId, opts?: SwitchOptions & { strategy?: SwitchStrategy }): Promise<SwitchResult> {
     const reg = await this.registry.load();
-    await this.refreshProviderUsage(provider, reg, { offline: reg.settings.offlineMode });
-    const ordered = this.registry.listAccounts(reg, provider);
     const activeId = reg.providers[provider].activeAccountId;
-    const candidates = await Promise.all(
-      ordered.map(async (account) => ({
-        account,
-        usage: await this.usageStore.getCached(provider, account.id),
-      })),
-    );
+    const candidates = await this.selectionCandidates(reg, provider);
     const active = candidates.find((c) => c.account.id === activeId);
+    const decision = await this.ownerDecision(reg, provider, candidates);
+    if (decision) {
+      if (decision.target) return this.switchAccount(provider, decision.target.id, opts);
+      if (!active) throw new AccswError('account_not_found', decision.reason);
+      return { provider, switched: false, fromAccountId: activeId, toAccountId: active.account.id,
+        toLabel: accountDisplayLabel(active.account), impact: 'hot' as const, reason: decision.reason, warnings: [] };
+    }
     const activeRemaining = active?.usage?.fiveHour?.remainingPct;
     if (!opts?.force && active && activeRemaining !== undefined && activeRemaining > 10 && !active.usage?.rejected) {
       return {
@@ -1396,13 +1454,8 @@ export class AccountSwitchManager {
         const latestReg = await this.registry.load();
         const autoState = await this.autoState.load();
         const activeId = latestReg.providers[pid].activeAccountId;
-        const candidates = await Promise.all(
-          this.registry.listAccounts(latestReg, pid).map(async (account) => ({
-            account,
-            usage: await this.usageStore.getCached(pid, account.id),
-          })),
-        );
-        const decision = evaluateAutoSwitch(
+        const candidates = await this.selectionCandidates(latestReg, pid);
+        const decision = await this.ownerDecision(latestReg, pid, candidates) ?? evaluateAutoSwitch(
           pid,
           candidates,
           activeId,
@@ -1461,13 +1514,8 @@ export class AccountSwitchManager {
           const latestReg = await this.registry.load();
           const autoState = await this.autoState.load();
           const activeId = latestReg.providers[pid].activeAccountId;
-          const candidates = await Promise.all(
-            this.registry.listAccounts(latestReg, pid).map(async (account) => ({
-              account,
-              usage: await this.usageStore.getCached(pid, account.id),
-            })),
-          );
-          const decision = evaluateAutoSwitch(
+          const candidates = await this.selectionCandidates(latestReg, pid);
+          const decision = await this.ownerDecision(latestReg, pid, candidates) ?? evaluateAutoSwitch(
             pid,
             candidates,
             activeId,
@@ -1573,6 +1621,8 @@ export class AccountSwitchManager {
           targetProvider: pid,
         });
         const targetAcc = this.registry.resolveAccount(reg, pid, query);
+        const pin = reg.providers[pid].manualGlobalAccountId;
+        if (pin && pin !== targetAcc.id) throw new AccswError('usage', 'Release the manual Global pin before applying this preset');
         const secret = await this.vault.loadSecret(pid, targetAcc.id);
         if (!secret) {
           throw new AccswError(
@@ -1844,6 +1894,9 @@ export class AccountSwitchManager {
         );
 
         const state = reg.providers[provider];
+        if (state.manualGlobalAccountId && removedIds.has(state.manualGlobalAccountId)) {
+          delete state.manualGlobalAccountId;
+        }
         if (state.activeAccountId && removedIds.has(state.activeAccountId)) {
           state.activeAccountId = undefined;
         }

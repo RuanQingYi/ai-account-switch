@@ -267,6 +267,8 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
     .option('--close-desktop', 'Close Antigravity Desktop without relaunching')
     .option('--no-restart-daemon', 'Do not restart Codex daemon when reload-auth is unsupported')
     .option('--force', 'Activate target without saving outgoing live credential first')
+    .option('--pin-global', 'Keep this Global account until explicitly unpinned')
+    .option('--automatic', 'Recheck the owner policy for an external automatic selection')
     .option('--json', 'Output machine-readable JSON')
     .action(
       wrapAction(
@@ -276,6 +278,8 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           query: string | undefined,
           opts: {
             strategy?: SwitchStrategy;
+            pinGlobal?: boolean;
+            automatic?: boolean;
             target?: 'all' | 'cli' | 'desktop';
             relaunch?: boolean;
             closeDesktop?: boolean;
@@ -289,6 +293,8 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
             `Switching ${provider} account...`,
             () =>
               manager.switchAccount(provider, query, {
+                pinGlobal: opts.pinGlobal,
+                automatic: opts.automatic,
                 strategy: opts.strategy,
                 target: opts.target,
                 relaunch: opts.relaunch,
@@ -303,6 +309,15 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
         },
       ),
     );
+
+  program.command('unpin <provider> <accountId>')
+    .description('Release the manual Global pin if it still belongs to this account')
+    .option('--json', 'Output machine-readable JSON')
+    .action(wrapAction('unpin', async (raw: string, accountId: string, opts: { json?: boolean }) => {
+      await manager.unpinGlobal(requireProvider(raw), accountId);
+      if (opts.json) emitJsonSuccess('unpin', { released: true });
+      else process.stdout.write('Global pin released\n');
+    }));
 
   async function renderCapturedAccountBox(provider: ProviderId, acc: Awaited<ReturnType<typeof manager.captureCurrentAccount>>): Promise<string> {
     const theme = PROVIDER_THEME[provider];
@@ -968,12 +983,13 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
     .command('reset <query>')
     .description('Redeem a Codex reset credit (requires explicit 2-step confirmation)')
     .option('--credit-id <id>', 'Specific reset credit ID')
+    .option('--request-id <id>', 'Idempotency key for this confirmed credit redemption')
     .option('--confirm', 'Confirm consuming one paid reset credit')
     .option('--json', 'Output JSON')
     .action(
       wrapAction(
         'codex reset',
-        async (query: string, opts: { creditId?: string; confirm?: boolean; json?: boolean }) => {
+        async (query: string, opts: { creditId?: string; requestId?: string; confirm?: boolean; json?: boolean }) => {
           let confirmed = Boolean(opts.confirm);
           if (!confirmed && process.stdin.isTTY && !opts.json) {
             const ans = await promptLine(
@@ -984,6 +1000,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           const res = await manager.redeemCodexResetCredit({
             query,
             creditId: opts.creditId,
+            redeemRequestId: opts.requestId,
             confirmed,
           });
           if (opts.json) emitJsonSuccess('codex reset', res);

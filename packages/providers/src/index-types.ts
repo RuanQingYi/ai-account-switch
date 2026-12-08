@@ -10,6 +10,8 @@ export interface CaptureOptions {
 }
 
 export interface SwitchOptions {
+  pinGlobal?: boolean;
+  automatic?: boolean;
   fromAccountId?: string;
   fromAccountEmail?: string;
   target?: 'all' | 'cli' | 'desktop';

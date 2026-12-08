@@ -152,6 +152,7 @@ export interface AutoSwitchSettings {
 }
 
 export interface RegistrySettings {
+  codexPriorityFile?: string;
   offlineMode: boolean;
   liveIntervalSeconds: number;
   autoswitch: AutoSwitchSettings;
@@ -162,6 +163,7 @@ export interface RegistrySettings {
 }
 
 export interface ProviderState {
+  manualGlobalAccountId?: string;
   activeAccountId?: string;
   previousAccountId?: string;
 }
