@@ -71,6 +71,7 @@ const AutoSwitchSettingsSchema = z.object({
 });
 
 const RegistrySettingsSchema = z.object({
+  codexPriorityFile: z.string().optional(),
   offlineMode: z.boolean().default(false),
   liveIntervalSeconds: z.number().int().min(5).max(3600).default(30),
   autoswitch: AutoSwitchSettingsSchema.default({
@@ -88,6 +89,7 @@ const RegistrySettingsSchema = z.object({
 });
 
 const ProviderStateSchema = z.object({
+  manualGlobalAccountId: z.string().optional(),
   activeAccountId: z.string().optional(),
   previousAccountId: z.string().optional(),
 });
@@ -518,6 +520,12 @@ export class RegistryStore {
     };
 
     switch (keyPath) {
+        case 'codexPriorityFile':
+          if (rawValue !== undefined && !path.isAbsolute(rawValue)) {
+            throw new AccswError('usage', 'Expected an absolute account priority file path');
+          }
+          s.codexPriorityFile = rawValue;
+          break;
       case 'offlineMode':
         s.offlineMode = rawValue === undefined ? false : parseBool(rawValue);
         break;
