@@ -52,10 +52,11 @@ function parseWhamWindow(raw: unknown): QuotaWindow | undefined {
     reset_at?: number | string;
     reset_after_seconds?: number;
   };
-  if (typeof obj.used_percent !== 'number' || !Number.isFinite(obj.used_percent)) {
+  if (typeof obj.used_percent !== 'number' || !Number.isFinite(obj.used_percent) ||
+      obj.used_percent < 0 || obj.used_percent > 100) {
     return undefined;
   }
-  const usedPct = Math.max(0, Math.min(100, Math.round(obj.used_percent * 100) / 100));
+  const usedPct = obj.used_percent;
   let resetsAt: string | undefined;
   if (typeof obj.reset_at === 'number' && Number.isFinite(obj.reset_at) && obj.reset_at > 0) {
     const ms = obj.reset_at > 10_000_000_000 ? obj.reset_at : obj.reset_at * 1000;
@@ -70,6 +71,7 @@ function parseWhamWindow(raw: unknown): QuotaWindow | undefined {
     usedPct,
     remainingPct: Math.max(0, Math.min(100, Math.round((100 - usedPct) * 100) / 100)),
     resetsAt,
+    ...((obj.reset_at != null || obj.reset_after_seconds != null) && !resetsAt ? { stale: true } : {}),
   };
 }
 
@@ -135,6 +137,8 @@ export async function fetchCodexUsageApi(
 
   const fiveHour = parseWhamWindow(data.rate_limit?.primary_window);
   const weekly = parseWhamWindow(data.rate_limit?.secondary_window);
+  const malformedWindow = (data.rate_limit?.primary_window != null && !fiveHour) ||
+    (data.rate_limit?.secondary_window != null && !weekly);
   const availableCount = data.rate_limit_reset_credits?.available_count;
 
   let cards: ResetCreditCard[] | undefined;
@@ -175,6 +179,7 @@ export async function fetchCodexUsageApi(
     plan: normalizeCodexPlanLabel(data.plan_type),
     fiveHour,
     weekly,
+    ...(malformedWindow ? { stale: true } : {}),
     creditsBalance,
     resetCredits:
       typeof availableCount === 'number' || cards

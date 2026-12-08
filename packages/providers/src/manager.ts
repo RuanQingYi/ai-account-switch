@@ -1068,6 +1068,13 @@ export class AccountSwitchManager {
       : null;
   }
 
+  public async shouldEvaluateAutoSelection(reg: RegistryData, provider: ProviderId): Promise<boolean> {
+    const count = reg.accounts.filter(account => account.provider === provider).length;
+    if (count !== 1 || provider !== 'codex' || !reg.settings.codexPriorityFile) return count >= 2;
+    // An enabled owner policy can select the sole account even before Global is initialized.
+    return (await this.ownerDecision(reg, provider, [])) !== null;
+  }
+
   public async switchAccount(
     provider: ProviderId,
     query?: string,
@@ -1367,7 +1374,7 @@ export class AccountSwitchManager {
     const active = candidates.find((c) => c.account.id === activeId);
     const decision = await this.ownerDecision(reg, provider, candidates);
     if (decision) {
-      if (decision.target) return this.switchAccount(provider, decision.target.id, opts);
+      if (decision.target) return this.switchAccount(provider, decision.target.id, { ...opts, automatic: true });
       if (!active) throw new AccswError('account_not_found', decision.reason);
       return { provider, switched: false, fromAccountId: activeId, toAccountId: active.account.id,
         toLabel: accountDisplayLabel(active.account), impact: 'hot' as const, reason: decision.reason, warnings: [] };
@@ -1395,7 +1402,7 @@ export class AccountSwitchManager {
     if (!picked) {
       throw new AccswError('account_not_found', `No healthy ${provider} candidate to rotate to`);
     }
-    return this.switchAccount(provider, picked.account.id, opts);
+    return this.switchAccount(provider, picked.account.id, { ...opts, automatic: true });
   }
 
   public async runAutoSwitchTick(opts?: {
@@ -1445,8 +1452,7 @@ export class AccountSwitchManager {
         continue;
       }
 
-      const ordered = this.registry.listAccounts(reg, pid);
-      if (ordered.length < 2) continue;
+      if (!(await this.shouldEvaluateAutoSelection(reg, pid))) continue;
 
       await this.refreshProviderUsage(pid, reg, { offline: reg.settings.offlineMode });
 
@@ -1526,6 +1532,7 @@ export class AccountSwitchManager {
           if (decision.action === 'switch' && decision.target) {
             const switchRes = await this.switchAccount(pid, decision.target.id, {
               restartDaemon: true,
+              automatic: true,
             });
             if (switchRes.switched) {
               return {

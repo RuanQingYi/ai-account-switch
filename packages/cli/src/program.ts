@@ -566,7 +566,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
               const out = [];
               for (const pid of list) {
                 const reg = await manager.registry.load();
-                if (manager.registry.listAccounts(reg, pid).length < 2 && list.length > 1) continue;
+                if (list.length > 1 && !(await manager.shouldEvaluateAutoSelection(reg, pid))) continue;
                 out.push(
                   await manager.rotateProvider(pid, {
                     strategy: opts.strategy,

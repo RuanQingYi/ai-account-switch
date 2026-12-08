@@ -220,7 +220,7 @@ export class UsageStore {
     const snap: UsageSnapshot = {
       ...entry.lastGood,
       stale: entry.lastError ? true : entry.lastGood.stale,
-      error: entry.lastError,
+      error: entry.lastError ?? entry.lastGood.error,
       retryAfterAt: entry.retryAfterAt ?? entry.providerRetryAfterAt,
     };
     if (snap.weekly) snap.weekly = enrichWeeklyPace(snap.weekly, nowMs);
@@ -260,7 +260,7 @@ export class UsageStore {
       const cached = entry.lastGood
         ? {
             ...entry.lastGood,
-            error: entry.lastError,
+            error: entry.lastError ?? entry.lastGood.error,
             retryAfterAt: entry.retryAfterAt ?? entry.providerRetryAfterAt,
           }
         : null;
@@ -356,8 +356,7 @@ export class UsageStore {
         ...g,
         weekly: g.weekly ? enrichWeeklyPace(g.weekly, nowMs) : undefined,
       })),
-      stale: false,
-      error: undefined,
+      stale: Boolean(snapshot.stale || snapshot.error),
       retryAfterAt: undefined,
     };
 
@@ -422,7 +421,7 @@ export class UsageStore {
           return {
             ...entry.lastGood,
             stale: Boolean(entry.lastError || entry.lastGood.stale),
-            error: entry.lastError,
+            error: entry.lastError ?? entry.lastGood.error,
             retryAfterAt: entry.retryAfterAt ?? entry.providerRetryAfterAt,
             ignored: true,
           };
