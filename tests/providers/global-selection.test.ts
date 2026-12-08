@@ -4,11 +4,11 @@ import { expect, it, vi } from 'vitest';
 import { getAccswHome, MemoryOsSecurityBackend } from '../../packages/core/src/index.js';
 import { AccountSwitchManager } from '../../packages/providers/src/index.js';
 
-it('honors a persistent manual pin at every selection entry point and resumes the ordered queue after release', async () => {
-  const home = path.join(getAccswHome(), 'global-choice');
+it.each(['stop_dispatch', 'temporary_plus'])('honors a persistent manual pin and resumes %s after release', async mode => {
+  const home = path.join(getAccswHome(), 'global-choice-' + mode);
   await fsp.mkdir(home, { recursive: true });
   const policy = path.join(home, 'account_priority.json');
-  await fsp.writeFile(policy, JSON.stringify({ codex: { enabled: true, accounts: [{ id: 'biz' }], on_exhausted: 'stop_dispatch' } }));
+  await fsp.writeFile(policy, JSON.stringify({ codex: { enabled: true, accounts: [{ id: 'biz' }], on_exhausted: mode } }));
   const security = new MemoryOsSecurityBackend();
   const mgr = new AccountSwitchManager({ home, osSecurity: security });
   await mgr.registry.mutate(reg => {
@@ -55,4 +55,70 @@ it('honors a persistent manual pin at every selection entry point and resumes th
   expect((await restarted.registry.load()).providers.codex.manualGlobalAccountId).toBeUndefined();
   await restarted.switchAccount('codex', 'plus', { pinGlobal: true });
   expect((await restarted.registry.load()).providers.codex).toMatchObject({ activeAccountId: 'plus', manualGlobalAccountId: 'plus' });
+});
+
+async function temporaryPlusManager() {
+  await fsp.mkdir(getAccswHome(), { recursive: true });
+  const home = await fsp.mkdtemp(path.join(getAccswHome(), 'temporary-plus-'));
+  const policy = path.join(home, 'account_priority.json');
+  const doc = JSON.stringify({ codex: { enabled: true, accounts: ['cx_business'], on_exhausted: 'temporary_plus' } });
+  await fsp.writeFile(policy, doc);
+  const mgr = new AccountSwitchManager({ home, osSecurity: new MemoryOsSecurityBackend() });
+  const ts = new Date().toISOString();
+  await mgr.registry.mutate(reg => {
+    reg.settings.codexPriorityFile = policy;
+    for (const [index, id] of ['cx_business', 'cx_plus'].entries()) {
+      mgr.registry.upsertAccount(reg, {
+        id, provider: 'codex', email: id + '@example.invalid', slot: index + 1,
+        plan: index ? 'Plus' : 'Business', authMethod: 'oauth', externalIds: {}, addedAt: ts,
+      });
+    }
+    mgr.registry.setActiveAccount(reg, 'codex', 'cx_business');
+  });
+  for (const id of ['cx_business', 'cx_plus']) await mgr.vault.saveSecret('codex', id, '{}');
+  vi.spyOn(mgr, 'refreshProviderUsage').mockResolvedValue(undefined);
+  vi.spyOn(mgr.codex, 'syncLivePayloadIfActive').mockResolvedValue(null);
+  vi.spyOn(mgr.codex, 'switchToAccount').mockImplementation(async target => ({
+    provider: 'codex', switched: true, toAccountId: target.id, toLabel: target.id, impact: 'hot', warnings: [],
+  }));
+  const used: Record<string, number> = { cx_business: 80, cx_plus: 10 };
+  vi.spyOn(mgr.usageStore, 'getCached').mockImplementation(async (provider, id) => {
+    const usedPct = used[id]!;
+    return { provider, accountId: id, fiveHour: { usedPct, remainingPct: 100 - usedPct }, fetchedAt: ts, source: 'api' };
+  });
+  return { mgr, policy, doc, used };
+}
+
+it('switches the Global account to temporary Plus and back on successive daemon ticks', async () => {
+  const { mgr, policy, doc, used } = await temporaryPlusManager();
+  expect((await mgr.runAutoSwitchTick({ provider: 'codex' }))[0]).toMatchObject({ event: 'switch', toAccountId: 'cx_plus' });
+  expect((await mgr.registry.load()).providers.codex.activeAccountId).toBe('cx_plus');
+  expect((await mgr.runAutoSwitchTick({ provider: 'codex' }))[0]).toMatchObject({ event: 'no-switch' });
+  used.cx_business = 0;
+  expect((await mgr.runAutoSwitchTick({ provider: 'codex' }))[0]).toMatchObject({ event: 'switch', toAccountId: 'cx_business' });
+  expect((await mgr.registry.load()).providers.codex.activeAccountId).toBe('cx_business');
+  expect(await fsp.readFile(policy, 'utf8')).toBe(doc);
+});
+
+it.each(['auto', 'rotate'])('rechecks changed reservations when %s commits an automatic choice', async command => {
+  const { mgr } = await temporaryPlusManager();
+  const originalSwitch = mgr.switchAccount.bind(mgr);
+  vi.spyOn(mgr, 'switchAccount').mockImplementationOnce(async (...args) => {
+    await fsp.writeFile(path.join(mgr.home, 'owner_reserved.json'), JSON.stringify({ codex: ['cx_plus'] }));
+    return originalSwitch(...args);
+  });
+  const action = command === 'auto' ? mgr.runAutoSwitchTick({ provider: 'codex' }) : mgr.rotateProvider('codex');
+  await expect(action).rejects.toMatchObject({ code: 'state_conflict' });
+  expect((await mgr.registry.load()).providers.codex.activeAccountId).toBe('cx_business');
+});
+
+it('selects a single eligible configured Business workspace when Global has no active account', async () => {
+  const { mgr, used } = await temporaryPlusManager();
+  used.cx_business = 20;
+  await mgr.registry.mutate(reg => {
+    reg.accounts = reg.accounts.filter(account => account.id === 'cx_business');
+    delete reg.providers.codex.activeAccountId;
+  });
+  expect((await mgr.runAutoSwitchTick({ provider: 'codex' }))[0]).toMatchObject({ event: 'switch', toAccountId: 'cx_business' });
+  expect((await mgr.registry.load()).providers.codex.activeAccountId).toBe('cx_business');
 });

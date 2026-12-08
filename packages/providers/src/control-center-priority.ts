@@ -1,8 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AccountRecord, AutoSwitchDecision, CandidateUsage } from '@accsw/core';
+import { normalizeCodexPlanLabel } from './codex/auth.js';
 
 type Eligibility = 'ready' | 'unavailable' | 'unknown';
+const nonBusinessPlans = new Set(['Plus', 'Pro', 'Free', 'Enterprise', 'Edu', 'api key']);
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -59,24 +61,41 @@ function validPercent(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
 }
 
-function eligibility({ account, usage }: CandidateUsage, reserved: Set<string>, now: number): Eligibility {
-  if (account.disabled || account.quarantined ||
-      [account.id, account.externalIds.chatgptAccountId, account.email, account.alias].some((v) => reserved.has(key(v)))) {
-    return 'unavailable';
-  }
+function currentUsage({ account, usage }: CandidateUsage, now: number, verified: boolean): CandidateUsage['usage'] {
   // Multica allows a quota snapshot to be used for at most 15 minutes.
   const age = usage ? now - Date.parse(usage.fetchedAt) : NaN;
   if (!usage || usage.provider !== 'codex' || usage.accountId !== account.id ||
-      usage.error || usage.stale || usage.ignored || usage.fiveHour?.stale || usage.weekly?.stale ||
+      usage.error || usage.stale || usage.ignored ||
       !Number.isFinite(age) || age < -60_000 || age > 15 * 60_000) {
-    return key(account.plan) === 'free' ? 'unavailable' : 'unknown';
+    return null;
   }
-  if (key(usage.plan || account.plan) === 'free' || usage.rejected) return 'unavailable';
+  // Offline Codex rollouts are not scoped to the requested workspace.
+  if (verified && (age < 0 || usage.source !== 'api')) {
+    return null;
+  }
+  return usage;
+}
+
+function planOf({ account, usage }: CandidateUsage): string | undefined {
+  return normalizeCodexPlanLabel(key(usage?.plan) || key(account.plan));
+}
+
+function eligibility(candidate: CandidateUsage, reserved: Set<string>, verified: boolean, now: number): Eligibility {
+  const { account, usage } = candidate;
+  if (account.disabled || account.quarantined || planOf(candidate) === 'Free' ||
+      [account.id, account.externalIds.chatgptAccountId, account.email, account.alias].some(v => reserved.has(key(v)))) {
+    return 'unavailable';
+  }
+  if (!usage || usage.fiveHour?.stale || usage.weekly?.stale) return 'unknown';
+  if (verified && [usage.fiveHour, usage.weekly, usage.rejected].some(window =>
+    window?.resetsAt != null && !(Date.parse(window.resetsAt) > now))) return 'unknown';
+  if (usage.rejected) return 'unavailable';
   const primary = usage.fiveHour?.usedPct;
   const weekly = usage.weekly?.usedPct;
+  const incomplete = !validPercent(primary) || (usage.weekly != null && !validPercent(weekly));
+  if (verified && incomplete) return 'unknown';
   if ((validPercent(primary) && primary >= 80) || (validPercent(weekly) && weekly >= 90)) return 'unavailable';
-  if (!validPercent(primary) || (usage.weekly !== undefined && !validPercent(weekly))) return 'unknown';
-  return 'ready';
+  return incomplete ? 'unknown' : 'ready';
 }
 
 function select(target: AccountRecord, activeId: string | undefined, reason: string): AutoSwitchDecision {
@@ -103,23 +122,50 @@ export async function evaluateCodexPriority(
   }
   if (config.enabled !== true || !Array.isArray(config.accounts) || !config.accounts.length) return unreadable;
   const mode = config.on_exhausted ?? config.onExhausted ?? 'stop_dispatch';
-  if (mode !== 'clear_and_fallback' && mode !== 'stop_dispatch') return unreadable;
+  const temporaryPlus = mode === 'temporary_plus';
+  if (!temporaryPlus && mode !== 'clear_and_fallback' && mode !== 'stop_dispatch') return unreadable;
 
-  const pool = candidates.filter(({ account }) => account.provider === 'codex');
   const now = Date.now();
+  const codexCandidates = candidates.filter(({ account }) => account.provider === 'codex');
+  // A duplicate storage ID cannot address a single account at switch time.
+  const ids = new Set<string>();
+  const ambiguousIds = new Set<string>();
+  for (const { account } of codexCandidates) {
+    const id = key(account.id);
+    if (ids.has(id)) ambiguousIds.add(id);
+    ids.add(id);
+  }
+  const pool = codexCandidates
+    .map(candidate => ({ account: candidate.account, usage: currentUsage(candidate, now, temporaryPlus) }));
   let uncertain = false;
+  let hasRankedBusiness = false;
   for (const entry of config.accounts) {
     const candidate = matchEntry(entry, pool);
-    const status = candidate ? eligibility(candidate, reserved, now) : 'unknown';
-    if (candidate && status === 'ready') return select(candidate.account, activeId, 'codex_priority_selected');
+    if (!candidate || (temporaryPlus && ambiguousIds.has(key(candidate.account.id)))) {
+      uncertain = true;
+      continue;
+    }
+    const status = eligibility(candidate, reserved, temporaryPlus, now);
+    if (temporaryPlus) {
+      const plan = planOf(candidate);
+      if (plan !== 'Business') {
+        if (!nonBusinessPlans.has(plan ?? '') && status !== 'unavailable') uncertain = true;
+        continue;
+      }
+      hasRankedBusiness = true;
+    }
+    if (status === 'ready') return select(candidate.account, activeId, 'codex_priority_selected');
     if (status === 'unknown') uncertain = true;
   }
-  if (uncertain) return unreadable;
+  if (uncertain || (temporaryPlus && !hasRankedBusiness)) return unreadable;
   if (mode === 'stop_dispatch') return { action: 'all-exhausted', reason: 'codex_priority_exhausted' };
 
-  // Multica owns clearing the file. Re-evaluate its current contents on every call.
-  const ready = pool.filter((candidate) => eligibility(candidate, reserved, now) === 'ready');
+  const ready = pool.filter(candidate => (!temporaryPlus || (planOf(candidate) === 'Plus' && !ambiguousIds.has(key(candidate.account.id)))) &&
+    eligibility(candidate, reserved, temporaryPlus, now) === 'ready');
+  if (temporaryPlus) {
+    ready.sort((a, b) => a.usage!.fiveHour!.usedPct - b.usage!.fiveHour!.usedPct || a.account.id.localeCompare(b.account.id));
+  }
   const fallback = ready.find(({ account }) => account.id === activeId) ?? ready[0];
-  return fallback ? select(fallback.account, activeId, 'codex_priority_fallback') :
+  return fallback ? select(fallback.account, activeId, temporaryPlus ? 'codex_priority_temporary_plus' : 'codex_priority_fallback') :
     { action: 'no-switch', reason: 'codex_priority_no_fallback' };
 }

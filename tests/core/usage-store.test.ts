@@ -3,6 +3,22 @@ import { describe, expect, it } from 'vitest';
 import { UsageStore, enrichWeeklyPace, getAccswHome } from '../../packages/core/src/index.js';
 
 describe('UsageStore & weekly pace', () => {
+  it('preserves an adapter-reported stale observation or error until a healthy sample replaces it', async () => {
+    const store = new UsageStore(path.join(getAccswHome(), 'usage-store-observation'));
+    const sample = {
+      provider: 'codex' as const, accountId: 'workspace', source: 'api' as const, fetchedAt: new Date().toISOString(),
+      fiveHour: { usedPct: 10, remainingPct: 90 },
+    };
+    for (const flags of [{ stale: true }, { error: 'invalid_quota' }]) {
+      await store.recordSuccess('codex', 'workspace', { ...sample, ...flags });
+      expect(await store.getCached('codex', 'workspace')).toMatchObject({ ...flags, stale: true });
+    }
+    await store.recordSuccess('codex', 'workspace', sample);
+    const recovered = await store.getCached('codex', 'workspace');
+    expect(recovered?.stale).toBe(false);
+    expect(recovered?.error).toBeUndefined();
+  });
+
   it('enforces leases, TTL freshness, and 429 backoff while preserving lastGoodUsage', async () => {
     const store = new UsageStore(path.join(getAccswHome(), 'usage-store-test'));
     const t0 = Date.parse('2026-11-25T10:00:00Z');
