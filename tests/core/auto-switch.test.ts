@@ -110,4 +110,59 @@ describe('AutoSwitchEngine', () => {
     expect(cooldown.action).toBe('no-switch');
     expect(cooldown.reason).toBe('cooldown_active');
   });
+
+  it('strictly prioritizes Codex Business accounts over lower-usage Plus accounts and falls back to Plus only when all Business are exhausted', () => {
+    const biz1 = mkCandidate('cx_biz_1', 95, 30, later, { provider: 'codex', plan: 'Business' });
+    const biz2 = mkCandidate('cx_biz_2', 55, 40, later, { provider: 'codex', plan: 'Business' });
+    const plus1 = mkCandidate('cx_plus_1', 2, 5, later, { provider: 'codex', plan: 'Plus' });
+
+    // Business #2 (55%) MUST beat Plus #1 (2%) under default "best" strategy
+    const pickBiz = evaluateAutoSwitch('codex', [plus1, biz1, biz2], 'cx_biz_1', baseSettings, undefined, now);
+    expect(pickBiz.action).toBe('switch');
+    expect(pickBiz.target?.id).toBe('cx_biz_2');
+
+    // Only when ALL Business accounts are over threshold/exhausted does it fall back to Plus
+    const biz2Exhausted = mkCandidate('cx_biz_2', 95, 40, later, { provider: 'codex', plan: 'Business' });
+    const pickPlus = evaluateAutoSwitch('codex', [plus1, biz1, biz2Exhausted], 'cx_biz_1', baseSettings, undefined, now);
+    expect(pickPlus.action).toBe('switch');
+    expect(pickPlus.target?.id).toBe('cx_plus_1');
+
+    // When active on Plus and a Business account recovers (past cooldown), proactively return to Business
+    const bizRecovered = mkCandidate('cx_biz_2', 10, 20, later, { provider: 'codex', plan: 'Business' });
+    const returnBiz = evaluateAutoSwitch('codex', [plus1, bizRecovered], 'cx_plus_1', baseSettings, undefined, now);
+    expect(returnBiz.action).toBe('switch');
+    expect(returnBiz.target?.id).toBe('cx_biz_2');
+    expect(returnBiz.reason).toBe('higher_plan_tier_recovered');
+
+    // Cooldown prevents flapping back from Plus immediately after switching
+    const heldByCooldown = evaluateAutoSwitch(
+      'codex',
+      [plus1, bizRecovered],
+      'cx_plus_1',
+      baseSettings,
+      { lastSwitchAt: new Date(now - 30_000).toISOString() },
+      now,
+    );
+    expect(heldByCooldown.action).toBe('no-switch');
+    expect(heldByCooldown.reason).toBe('within_threshold');
+  });
+
+  it('normalizes expired window resets (fetchedAt < resetsAt <= now) so freshly reset Business accounts recover immediately', () => {
+    const biz1 = mkCandidate('cx_biz_1', 96, 40, later, { provider: 'codex', plan: 'Business' });
+    const biz2Reset: CandidateUsage = {
+      account: mkAccount('cx_biz_2', { provider: 'codex', plan: 'Business' }),
+      usage: {
+        provider: 'codex',
+        accountId: 'cx_biz_2',
+        fetchedAt: '2026-11-25T09:00:00Z',
+        fiveHour: { usedPct: 100, remainingPct: 0, resetsAt: '2026-11-25T09:30:00Z' },
+        weekly: { usedPct: 20, remainingPct: 80, resetsAt: later },
+        source: 'api',
+      },
+    };
+    const plus1 = mkCandidate('cx_plus_1', 1, 5, later, { provider: 'codex', plan: 'Plus' });
+    const res = evaluateAutoSwitch('codex', [plus1, biz1, biz2Reset], 'cx_biz_1', baseSettings, undefined, now);
+    expect(res.action).toBe('switch');
+    expect(res.target?.id).toBe('cx_biz_2');
+  });
 });

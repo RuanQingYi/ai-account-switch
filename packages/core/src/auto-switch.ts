@@ -35,10 +35,56 @@ export interface AutoSwitchDecision {
   measuredWindow?: string;
 }
 
+export function getPlanTierRank(
+  provider: ProviderId,
+  account: AccountRecord,
+  usage: UsageSnapshot | null,
+): number {
+  const rawPlan = ((usage?.plan || account.plan) ?? '').trim().toLowerCase();
+  if (!rawPlan || rawPlan === 'unknown') return 1;
+  if (rawPlan.includes('free')) return 0;
+  if (provider === 'codex') {
+    if (rawPlan.includes('business') || rawPlan.includes('team') || rawPlan.includes('enterprise')) return 3;
+    if (rawPlan.includes('pro')) return 2;
+    if (rawPlan.includes('plus')) return 1;
+    return 1;
+  }
+  if (provider === 'claude') {
+    if (rawPlan.includes('enterprise') || rawPlan.includes('team') || rawPlan.includes('ultra') || rawPlan.includes('max')) {
+      return 3;
+    }
+    if (rawPlan.includes('pro')) return 2;
+    return 1;
+  }
+  if (provider === 'antigravity') {
+    if (rawPlan.includes('ultra')) return 3;
+    if (rawPlan.includes('pro')) return 2;
+    return 1;
+  }
+  return 1;
+}
+
+function effectiveWindowUsedPct(
+  win: { usedPct?: number; resetsAt?: string } | undefined,
+  fetchedMs: number,
+  nowMs: number,
+): number | undefined {
+  if (!win || typeof win.usedPct !== 'number' || !Number.isFinite(win.usedPct)) return undefined;
+  if (win.resetsAt) {
+    const resetMs = Date.parse(win.resetsAt);
+    // Only normalize to 0% when the reset timestamp actually crossed AFTER the sample was fetched
+    if (Number.isFinite(resetMs) && Number.isFinite(fetchedMs) && fetchedMs < resetMs && resetMs <= nowMs) {
+      return 0;
+    }
+  }
+  return win.usedPct;
+}
+
 export function getWindowLimits(
   account: AccountRecord,
   usage: UsageSnapshot | null,
   settings: AutoSwitchSettings,
+  nowMs = Date.now(),
 ): {
   fiveHourUsed?: number;
   weeklyUsed?: number;
@@ -67,8 +113,9 @@ export function getWindowLimits(
     };
   }
 
-  const fiveHourUsed = usage.fiveHour?.usedPct;
-  const weeklyUsed = usage.weekly?.usedPct;
+  const fetchedMs = usage.fetchedAt ? Date.parse(usage.fetchedAt) : Number.NaN;
+  const fiveHourUsed = effectiveWindowUsedPct(usage.fiveHour, fetchedMs, nowMs);
+  const weeklyUsed = effectiveWindowUsedPct(usage.weekly, fetchedMs, nowMs);
   const weeklyResetsAt = usage.weekly?.resetsAt ? Date.parse(usage.weekly.resetsAt) : undefined;
 
   let scopedUsed: number | undefined;
@@ -81,8 +128,9 @@ export function getWindowLimits(
       .filter(Boolean);
     for (const m of usage.scopedModels) {
       if (targets.includes('all') || targets.includes(m.name.toLowerCase())) {
-        if (scopedUsed === undefined || m.usedPct > scopedUsed) {
-          scopedUsed = m.usedPct;
+        const effUsed = effectiveWindowUsedPct(m, fetchedMs, nowMs);
+        if (effUsed !== undefined && (scopedUsed === undefined || effUsed > scopedUsed)) {
+          scopedUsed = effUsed;
           scopedResetsAt = m.resetsAt ? Date.parse(m.resetsAt) : undefined;
           scopedModelName = m.name;
         }
@@ -90,9 +138,14 @@ export function getWindowLimits(
     }
   }
 
+  const rejectedResetsMs = usage.rejected?.resetsAt ? Date.parse(usage.rejected.resetsAt) : NaN;
+  const rejectedActive =
+    Boolean(usage.rejected) &&
+    !(Number.isFinite(rejectedResetsMs) && Number.isFinite(fetchedMs) && fetchedMs < rejectedResetsMs && rejectedResetsMs <= nowMs);
+
   const margins: number[] = [];
   let overLine = false;
-  let atLimit = Boolean(usage.rejected);
+  let atLimit = rejectedActive;
 
   if (fiveHourUsed !== undefined) {
     margins.push(fiveHourThreshold - fiveHourUsed);
@@ -110,7 +163,7 @@ export function getWindowLimits(
     if (scopedUsed >= 100) atLimit = true;
   }
 
-  if (usage.rejected) {
+  if (rejectedActive) {
     overLine = true;
     atLimit = true;
   }
@@ -129,7 +182,7 @@ export function getWindowLimits(
     weeklyThreshold,
     overLine,
     atLimit,
-    hasUsableUsage: margins.length > 0 || Boolean(usage.rejected),
+    hasUsableUsage: margins.length > 0 || rejectedActive,
   };
 }
 
@@ -162,8 +215,17 @@ export function selectManualSwitchTarget(
         !c.account.quarantined &&
         (settings.includeApiKeyAccounts || c.account.authMethod !== 'apikey'),
     );
-    const nonLimited = valid.find((c) => !getWindowLimits(c.account, c.usage, settings).atLimit);
-    return nonLimited ?? valid[0] ?? null;
+    const nonLimited = valid.filter((c) => !getWindowLimits(c.account, c.usage, settings, nowMs).atLimit);
+    if (nonLimited.length > 0) {
+      const bestTier = Math.max(
+        ...nonLimited.map((c) => getPlanTierRank(c.account.provider, c.account, c.usage)),
+      );
+      const topTierMatch = nonLimited.find(
+        (c) => getPlanTierRank(c.account.provider, c.account, c.usage) === bestTier,
+      );
+      return topTierMatch ?? nonLimited[0] ?? null;
+    }
+    return valid[0] ?? null;
   }
 
   return rankCandidates(eligible, strategy, settings, nowMs)[0] ?? null;
@@ -176,11 +238,12 @@ export function rankCandidates(
   nowMs = Date.now(),
 ): CandidateUsage[] {
   const scored = candidates.map((c) => {
-    const limits = getWindowLimits(c.account, c.usage, settings);
+    const limits = getWindowLimits(c.account, c.usage, settings, nowMs);
     const effectiveReset = limits.weeklyResetsAt ?? limits.scopedResetsAt ?? Infinity;
     const headroom = limits.hasUsableUsage ? limits.worstMarginRemaining : -1000;
     const tier = c.account.priorityTier ?? 0;
-    return { c, limits, effectiveReset, headroom, tier };
+    const planTier = getPlanTierRank(c.account.provider, c.account, c.usage);
+    return { c, limits, effectiveReset, headroom, tier, planTier };
   });
 
   scored.sort((a, b) => {
@@ -194,8 +257,14 @@ export function rankCandidates(
       return a.limits.hasUsableUsage ? -1 : 1;
     }
 
+    // Free accounts always sort behind paid accounts
+    const aFree = a.planTier === 0;
+    const bFree = b.planTier === 0;
+    if (aFree !== bFree) return aFree ? 1 : -1;
+
     if (strategy === 'priority-consume-first') {
       if (a.tier !== b.tier) return b.tier - a.tier;
+      if (a.planTier !== b.planTier) return b.planTier - a.planTier;
       const aUnder = !a.limits.overLine;
       const bUnder = !b.limits.overLine;
       if (aUnder !== bUnder) return aUnder ? -1 : 1;
@@ -203,15 +272,20 @@ export function rankCandidates(
       return b.headroom - a.headroom;
     }
 
+    // Under-threshold accounts always beat over-threshold accounts before tier/headroom comparison
+    const aUnder = !a.limits.overLine;
+    const bUnder = !b.limits.overLine;
+    if (aUnder !== bUnder) return aUnder ? -1 : 1;
+
+    // Higher explicit priorityTier or paid plan tier (e.g. Codex Business > Plus) always takes precedence
+    if (a.tier !== b.tier) return b.tier - a.tier;
+    if (a.planTier !== b.planTier) return b.planTier - a.planTier;
+
     if (strategy === 'weekly-first' || strategy === 'consume-first') {
       // Accounts under threshold with hysteresis landing room first
       const aLandingRoom = a.headroom >= settings.hysteresisPct;
       const bLandingRoom = b.headroom >= settings.hysteresisPct;
       if (aLandingRoom !== bLandingRoom) return aLandingRoom ? -1 : 1;
-
-      const aUnder = !a.limits.overLine;
-      const bUnder = !b.limits.overLine;
-      if (aUnder !== bUnder) return aUnder ? -1 : 1;
 
       if (aUnder && bUnder) {
         if (a.effectiveReset !== b.effectiveReset) {
@@ -224,7 +298,7 @@ export function rankCandidates(
       return b.headroom - a.headroom;
     }
 
-    // 'best' (default): most headroom remaining
+    // 'best' (default): most headroom remaining within the highest available tier
     return b.headroom - a.headroom;
   });
 
@@ -248,7 +322,7 @@ export function evaluateAutoSwitch(
     return { action: 'no-switch', reason: 'no_active_account' };
   }
 
-  const activeLimits = getWindowLimits(active.account, active.usage, settings);
+  const activeLimits = getWindowLimits(active.account, active.usage, settings, nowMs);
   if (!activeLimits.hasUsableUsage && !active.account.quarantined) {
     return { action: 'no-switch', reason: 'active_usage_unavailable' };
   }
@@ -274,12 +348,14 @@ export function evaluateAutoSwitch(
 
   const ranked = rankCandidates(eligible, settings.strategy, settings, nowMs);
   const top = ranked[0]!;
-  const topLimits = getWindowLimits(top.account, top.usage, settings);
+  const topLimits = getWindowLimits(top.account, top.usage, settings, nowMs);
+  const activePlanTier = getPlanTierRank(provider, active.account, active.usage);
+  const topPlanTier = getPlanTierRank(provider, top.account, top.usage);
 
   // priority-consume-first never lands on an account over its switch lines
   if (settings.strategy === 'priority-consume-first') {
     const viable = ranked.find((c) => {
-      const l = getWindowLimits(c.account, c.usage, settings);
+      const l = getWindowLimits(c.account, c.usage, settings, nowMs);
       return l.hasUsableUsage && !l.overLine && !l.atLimit;
     });
     if (!viable) {
@@ -290,26 +366,51 @@ export function evaluateAutoSwitch(
     }
     const viableTier = viable.account.priorityTier ?? 0;
     const activeTier = active.account.priorityTier ?? 0;
-    if (activeLimits.overLine || activeLimits.atLimit || (!inCooldown && viableTier > activeTier)) {
+    const viablePlanTier = getPlanTierRank(provider, viable.account, viable.usage);
+    if (
+      activeLimits.overLine ||
+      activeLimits.atLimit ||
+      (!inCooldown && (viableTier > activeTier || (viableTier === activeTier && viablePlanTier > activePlanTier)))
+    ) {
       return {
         action: 'switch',
         target: viable.account,
         reason:
           activeLimits.overLine || activeLimits.atLimit
             ? 'active_over_threshold'
-            : `higher_priority_tier_${viableTier}`,
+            : viableTier > activeTier
+              ? `higher_priority_tier_${viableTier}`
+              : 'higher_plan_tier_recovered',
       };
     }
     return { action: 'no-switch', reason: 'active_priority_healthy' };
   }
 
-  // consume-first proactively switches to sooner-resetting weekly account with landing room
+  // Proactively return to a higher plan tier (e.g. Codex Business over Plus) once a healthy higher-tier seat exists
+  if (
+    !activeLimits.overLine &&
+    !activeLimits.atLimit &&
+    !inCooldown &&
+    topLimits.hasUsableUsage &&
+    !topLimits.overLine &&
+    !topLimits.atLimit &&
+    topPlanTier > activePlanTier
+  ) {
+    return {
+      action: 'switch',
+      target: top.account,
+      reason: 'higher_plan_tier_recovered',
+    };
+  }
+
+  // consume-first proactively switches to sooner-resetting weekly account with landing room (same or higher tier only)
   if (settings.strategy === 'consume-first' && !activeLimits.overLine && !inCooldown) {
     const activeReset = activeLimits.weeklyResetsAt ?? Infinity;
     const topReset = topLimits.weeklyResetsAt ?? Infinity;
     if (
       topLimits.hasUsableUsage &&
       !topLimits.overLine &&
+      topPlanTier >= activePlanTier &&
       topLimits.worstMarginRemaining >= settings.hysteresisPct &&
       topReset < activeReset
     ) {
@@ -392,7 +493,7 @@ export function summarizeQuotaDecision(
     };
   }
 
-  const limits = getWindowLimits(account, usage, settings);
+  const limits = getWindowLimits(account, usage, settings, nowMs);
   if (!limits.hasUsableUsage || usage.stale) {
     return {
       schemaVersion: 1,
