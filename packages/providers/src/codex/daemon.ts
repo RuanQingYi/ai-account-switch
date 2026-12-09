@@ -528,6 +528,27 @@ export async function reconcileCodexSessionBeforeLaunch(opts: {
   };
 }
 
+/**
+ * Codex provisions its Windows sandbox once per machine and records it in the default home.
+ * Without the same records, a session home cannot run commands or write files in a sandboxed mode.
+ */
+export async function syncCodexSandboxState(codexHomeDefault: string, sessionHome: string): Promise<void> {
+  const copy = async (file: string, keepExisting = false) => {
+    const source = await fs.promises.readFile(path.join(codexHomeDefault, file)).catch(() => null);
+    if (!source) return;
+    const target = path.join(sessionHome, file);
+    const current = await fs.promises.readFile(target).catch(() => null);
+    if (current && (keepExisting || current.equals(source))) return;
+    await atomicWriteFile(target, source);
+  };
+  await Promise.all([
+    copy(path.join('.sandbox', 'setup_marker.json')),
+    copy(path.join('.sandbox-secrets', 'sandbox_users.json')),
+    // Codex adds each workspace's sandbox identity here on first use, so only seed it.
+    copy('cap_sid', true),
+  ]);
+}
+
 export async function launchCodexSession(opts: {
   home: string;
   accountId: string;
@@ -561,6 +582,7 @@ export async function launchCodexSession(opts: {
   if (fs.existsSync(defaultConfigToml) && !fs.existsSync(sessionConfigToml)) {
     await fs.promises.copyFile(defaultConfigToml, sessionConfigToml).catch(() => {});
   }
+  await syncCodexSandboxState(opts.codexHomeDefault, sessionHome).catch(() => {});
 
   const exe = opts.executable ?? (await resolveCodexExecutable(opts.codexHomeDefault)) ?? 'codex';
   try {
