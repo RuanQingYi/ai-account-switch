@@ -280,4 +280,20 @@ describe('owner-managed Codex priority', () => {
       expect(await evaluateCodexPriority(file, [business, plus], undefined)).toMatchObject({ action: 'no-switch' });
     }
   });
+
+  it('in clear_and_fallback mode prefers remaining Business accounts over lower-usage Plus and holds on expired reset cache', async () => {
+    const prioBiz = candidate('cx_prio_biz', 85, 20, 'Business');
+    const unrankedBiz = candidate('cx_unranked_biz', 45, 30, 'Business');
+    const plusFirst = candidate('cx_plus_first', 1, 5, 'Plus');
+    await configure([prioBiz.account.id], 'clear_and_fallback');
+
+    // Plus sits first in registry with 1% usage, but unranked Business (45%) must beat it
+    expect(await evaluateCodexPriority(file, [plusFirst, prioBiz, unrankedBiz], prioBiz.account.id))
+      .toMatchObject({ action: 'switch', target: { id: unrankedBiz.account.id } });
+
+    // If prioritized Business has an expired resetsAt <= now on its over-limit window, treat as unknown (no premature Plus jump)
+    prioBiz.usage!.fiveHour!.resetsAt = new Date(Date.now() - 60_000).toISOString();
+    expect(await evaluateCodexPriority(file, [plusFirst, prioBiz], prioBiz.account.id))
+      .toMatchObject({ action: 'no-switch', reason: 'codex_priority_unreadable' });
+  });
 });
