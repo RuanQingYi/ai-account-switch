@@ -99,7 +99,65 @@ export async function prepareClaudeSessionDir(opts: {
     await ensurePrivateDir(sessionProjects);
   }
 
+  await restoreDefaultInstructions(
+    sessionDir,
+    path.resolve(opts.sourceHome ?? getDefaultClaudeConfigHome()),
+  );
+
   return sessionDir;
+}
+
+// Claude Code >= 2.1.347 no longer loads ~/.claude/CLAUDE.md and ~/.claude/rules when
+// CLAUDE_CONFIG_DIR is set, so point the session dir back at them. Only missing entries
+// are created; anything already there (even a dangling link) is left alone.
+async function restoreDefaultInstructions(sessionDir: string, sourceHome: string): Promise<void> {
+  const isMissing = (p: string) =>
+    fsp.lstat(p).then(
+      () => false,
+      (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
+    );
+  const contains = (parent: string, child: string) => {
+    const rel = path.relative(parent, child);
+    return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  };
+
+  const sourceMemory = path.join(sourceHome, 'CLAUDE.md');
+  const sessionMemory = path.join(sessionDir, 'CLAUDE.md');
+  if (
+    (await fsp.stat(sourceMemory).catch(() => null))?.isFile() &&
+    (await isMissing(sessionMemory))
+  ) {
+    const target =
+      sourceHome === path.resolve(getDefaultClaudeConfigHome())
+        ? '~/.claude/CLAUDE.md'
+        : sourceMemory.replaceAll('\\', '/');
+    // 'wx' never overwrites and never writes through a link
+    await fsp
+      .writeFile(sessionMemory, `@${target}\n`, { flag: 'wx', mode: 0o600 })
+      .catch(() => {});
+  }
+
+  const sourceRules = path.join(sourceHome, 'rules');
+  const sessionRules = path.join(sessionDir, 'rules');
+  if (
+    (await fsp.stat(sourceRules).catch(() => null))?.isDirectory() &&
+    (await isMissing(sessionRules))
+  ) {
+    const [realRules, realSession] = await Promise.all([
+      fsp.realpath(sourceRules).catch(() => null),
+      fsp.realpath(sessionDir).catch(() => null),
+    ]);
+    // A link that resolves into or above the session dir would loop back on itself
+    if (
+      realRules &&
+      realSession &&
+      !contains(realRules, realSession) &&
+      !contains(realSession, realRules)
+    ) {
+      const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+      await fsp.symlink(sourceRules, sessionRules, linkType).catch(() => {});
+    }
+  }
 }
 
 export async function launchClaudeSession(opts: ClaudeSessionOptions): Promise<number> {
