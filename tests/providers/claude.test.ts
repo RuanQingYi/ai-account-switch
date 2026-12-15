@@ -129,6 +129,7 @@ describe('ClaudeAdapter & Claude mechanics', () => {
       },
       shareHistory: false,
       liveCredentialsRaw: JSON.stringify(liveCreds),
+      sourceHome: claudeDir,
     });
     expect(fs.existsSync(path.join(sessionDir, '.credentials.json'))).toBe(true);
   });
@@ -514,5 +515,162 @@ describe('ClaudeAdapter & Claude mechanics', () => {
     expect(afterStat.isSymbolicLink()).toBe(false);
     expect(afterStat.isDirectory()).toBe(true);
     expect(await fsp.readFile(realProjectFile, 'utf8')).toBe('{"kept":true}\n');
+  });
+});
+
+describe('Claude session default instructions (Claude Code >= 2.1.347)', () => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  let seq = 0;
+
+  async function fixture(opts: { memory?: boolean; rules?: boolean } = {}) {
+    const base = path.join(getAccswHome(), `claude-instr-${++seq}`);
+    const defaultHome = path.join(base, 'user-home', '.claude');
+    await fsp.mkdir(defaultHome, { recursive: true });
+    if (opts.memory !== false) {
+      await fsp.writeFile(path.join(defaultHome, 'CLAUDE.md'), 'GLOBAL_NOTE\n', 'utf8');
+    }
+    if (opts.rules !== false) {
+      await fsp.mkdir(path.join(defaultHome, 'rules'), { recursive: true });
+      await fsp.writeFile(path.join(defaultHome, 'rules', 'a.md'), 'GLOBAL_RULE\n', 'utf8');
+    }
+    const account = {
+      id: `instr-${seq}`,
+      provider: 'claude' as const,
+      slot: 1,
+      email: 'instr@example.com',
+      authMethod: 'api_key',
+      externalIds: {},
+      addedAt: '2026-12-01T00:00:00Z',
+    };
+    const home = path.join(base, 'accsw');
+    const prepare = (sourceHome: string | undefined = defaultHome) =>
+      prepareClaudeSessionDir({
+        home,
+        account,
+        payload: { credentialsRaw: 'sk-ant-api03-instr000000' },
+        shareHistory: false,
+        liveCredentialsRaw: null,
+        sourceHome,
+      });
+    return { base, defaultHome, home, account, prepare };
+  }
+
+  it('imports the default CLAUDE.md and links the default rules exactly once', async () => {
+    const fx = await fixture();
+    const sessionDir = await fx.prepare();
+
+    const memory = path.join(sessionDir, 'CLAUDE.md');
+    const expected = `@${path.join(fx.defaultHome, 'CLAUDE.md').replaceAll('\\', '/')}\n`;
+    expect(await fsp.readFile(memory, 'utf8')).toBe(expected);
+    expect((await fsp.lstat(memory)).isSymbolicLink()).toBe(false);
+
+    const rules = path.join(sessionDir, 'rules');
+    expect((await fsp.lstat(rules)).isSymbolicLink()).toBe(true);
+    expect(await fsp.readFile(path.join(rules, 'a.md'), 'utf8')).toBe('GLOBAL_RULE\n');
+
+    // Idempotent, and nothing else is shared with the default profile
+    await fsp.appendFile(memory, 'USER_EDIT\n', 'utf8');
+    await fx.prepare();
+    expect(await fsp.readFile(memory, 'utf8')).toBe(`${expected}USER_EDIT\n`);
+    expect((await fsp.lstat(path.join(sessionDir, 'projects'))).isSymbolicLink()).toBe(false);
+    expect((await fsp.readdir(sessionDir)).sort()).toEqual(
+      ['.claude.json', 'CLAUDE.md', 'projects', 'rules'].sort(),
+    );
+    expect(await fsp.readFile(path.join(fx.defaultHome, 'CLAUDE.md'), 'utf8')).toBe('GLOBAL_NOTE\n');
+  });
+
+  it('writes the portable @~/.claude/CLAUDE.md import for the real default home', async () => {
+    const fx = await fixture();
+    const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    const fakeUserHome = path.dirname(fx.defaultHome);
+    process.env.HOME = fakeUserHome;
+    process.env.USERPROFILE = fakeUserHome;
+    try {
+      const sessionDir = await prepareClaudeSessionDir({
+        home: fx.home,
+        account: fx.account,
+        payload: { credentialsRaw: 'sk-ant-api03-instr000000' },
+        shareHistory: false,
+        liveCredentialsRaw: null,
+      });
+      expect(await fsp.readFile(path.join(sessionDir, 'CLAUDE.md'), 'utf8')).toBe(
+        '@~/.claude/CLAUDE.md\n',
+      );
+      expect(await fsp.readFile(path.join(sessionDir, 'rules', 'a.md'), 'utf8')).toBe(
+        'GLOBAL_RULE\n',
+      );
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('creates nothing when the default instructions do not exist or have the wrong type', async () => {
+    const missing = await fixture({ memory: false, rules: false });
+    const dirA = await missing.prepare();
+    expect(fs.existsSync(path.join(dirA, 'CLAUDE.md'))).toBe(false);
+    expect(fs.existsSync(path.join(dirA, 'rules'))).toBe(false);
+
+    const wrong = await fixture({ memory: false, rules: false });
+    await fsp.mkdir(path.join(wrong.defaultHome, 'CLAUDE.md'));
+    await fsp.writeFile(path.join(wrong.defaultHome, 'rules'), 'not a directory', 'utf8');
+    const dirB = await wrong.prepare();
+    expect(fs.existsSync(path.join(dirB, 'CLAUDE.md'))).toBe(false);
+    expect(fs.existsSync(path.join(dirB, 'rules'))).toBe(false);
+  });
+
+  it('keeps existing custom files and directories unchanged', async () => {
+    const fx = await fixture();
+    const sessionDir = await fx.prepare(path.join(fx.base, 'no-such-default'));
+    await fsp.writeFile(path.join(sessionDir, 'CLAUDE.md'), 'PROFILE_ONLY\n', 'utf8');
+    await fsp.mkdir(path.join(sessionDir, 'rules'));
+    await fsp.writeFile(path.join(sessionDir, 'rules', 'own.md'), 'PROFILE_RULE\n', 'utf8');
+
+    await fx.prepare();
+    expect(await fsp.readFile(path.join(sessionDir, 'CLAUDE.md'), 'utf8')).toBe('PROFILE_ONLY\n');
+    expect((await fsp.lstat(path.join(sessionDir, 'rules'))).isSymbolicLink()).toBe(false);
+    expect(await fsp.readdir(path.join(sessionDir, 'rules'))).toEqual(['own.md']);
+  });
+
+  it('keeps existing links unchanged, including dangling ones', async () => {
+    const fx = await fixture();
+    const sessionDir = await fx.prepare(path.join(fx.base, 'no-such-default'));
+    const gone = path.join(fx.base, 'gone');
+    await fsp.symlink(path.join(gone, 'memory'), path.join(sessionDir, 'CLAUDE.md'), linkType);
+    await fsp.symlink(path.join(gone, 'rules'), path.join(sessionDir, 'rules'), linkType);
+    const before = await Promise.all(
+      ['CLAUDE.md', 'rules'].map((name) => fsp.readlink(path.join(sessionDir, name))),
+    );
+
+    await fx.prepare();
+    for (const [i, name] of ['CLAUDE.md', 'rules'].entries()) {
+      expect((await fsp.lstat(path.join(sessionDir, name))).isSymbolicLink()).toBe(true);
+      expect(await fsp.readlink(path.join(sessionDir, name))).toBe(before[i]);
+    }
+    expect(fs.existsSync(gone)).toBe(false);
+  });
+
+  it('never links the session rules back into the session directory', async () => {
+    const fx = await fixture({ rules: false });
+    const sessionDir = await fx.prepare();
+    expect(fs.existsSync(path.join(sessionDir, 'rules'))).toBe(false);
+
+    // Default rules resolve to the session dir itself, then to one of its ancestors
+    await fsp.symlink(sessionDir, path.join(fx.defaultHome, 'rules'), linkType);
+    await fx.prepare();
+    expect(fs.existsSync(path.join(sessionDir, 'rules'))).toBe(false);
+
+    await fsp.unlink(path.join(fx.defaultHome, 'rules'));
+    await fsp.symlink(fx.home, path.join(fx.defaultHome, 'rules'), linkType);
+    await fx.prepare();
+    expect(fs.existsSync(path.join(sessionDir, 'rules'))).toBe(false);
+
+    // The session dir used as its own source stays untouched
+    await fsp.unlink(path.join(fx.defaultHome, 'rules'));
+    const names = (await fsp.readdir(sessionDir)).sort();
+    await fx.prepare(sessionDir);
+    expect((await fsp.readdir(sessionDir)).sort()).toEqual(names);
   });
 });
