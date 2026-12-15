@@ -41,6 +41,24 @@ export function getDefaultClaudeGlobalConfigPath(): string {
   );
 }
 
+/**
+ * Claude Code keeps two state files for the default profile, on the same credentials: `~/.claude.json`, and
+ * `~/.claude/.claude.json` once a shell sets CLAUDE_CONFIG_DIR to the default folder (Codex shells do).
+ * Given one of them, return the other when it exists.
+ */
+export function getSiblingClaudeGlobalConfigPath(cfgPath: string): string | null {
+  const norm = (p: string) =>
+    process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+  const pair: [string, string] = [
+    path.join(os.homedir(), '.claude.json'),
+    path.join(getDefaultClaudeConfigHome(), '.claude.json'),
+  ];
+  const index = pair.findIndex((p) => norm(p) === norm(cfgPath));
+  if (index < 0) return null;
+  const sibling = pair[index === 0 ? 1 : 0];
+  return fs.existsSync(sibling) ? sibling : null;
+}
+
 export function getClaudeCredentialsPath(): string {
   const secureEnv = process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
   if (secureEnv !== undefined) {

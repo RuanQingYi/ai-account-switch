@@ -12,6 +12,7 @@ import {
   mapClaudeSeatTier,
   mergeSharedCredentialFields,
   parseClaudeResetCredits,
+  patchClaudeGlobalConfig,
   prepareClaudeSessionDir,
   refreshClaudeWithGate,
 } from '../../packages/providers/src/index.js';
@@ -672,5 +673,74 @@ describe('Claude session default instructions (Claude Code >= 2.1.347)', () => {
     const names = (await fsp.readdir(sessionDir)).sort();
     await fx.prepare(sessionDir);
     expect((await fsp.readdir(sessionDir)).sort()).toEqual(names);
+  });
+});
+
+describe('Claude account metadata when a shell sets CLAUDE_CONFIG_DIR to the default folder', () => {
+  let seq = 0;
+  const account = { accountUuid: 'uuid-new', emailAddress: 'new@example.com' };
+  const readJson = async (file: string) => JSON.parse(await fsp.readFile(file, 'utf8'));
+
+  async function withFakeHome(
+    configDir: 'unset' | 'default' | 'custom',
+    fn: (home: string) => Promise<void>,
+  ) {
+    const home = path.join(getAccswHome(), `claude-sibling-${++seq}`);
+    await fsp.mkdir(path.join(home, '.claude'), { recursive: true });
+    const saved = {
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+    };
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    if (configDir === 'unset') delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = path.join(home, configDir === 'default' ? '.claude' : 'other');
+    try {
+      await fn(home);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it('patches both default-profile state files, from either side', async () => {
+    for (const mode of ['unset', 'default'] as const) {
+      await withFakeHome(mode, async (home) => {
+        const files = [path.join(home, '.claude.json'), path.join(home, '.claude', '.claude.json')];
+        for (const file of files) {
+          await fsp.writeFile(
+            file,
+            JSON.stringify({ oauthAccount: { accountUuid: 'uuid-old' }, keep: file }),
+          );
+        }
+        await patchClaudeGlobalConfig(account, '');
+        for (const file of files) {
+          expect(await readJson(file)).toEqual({ oauthAccount: account, keep: file });
+        }
+      });
+    }
+  });
+
+  it('never creates the second state file, and leaves the default profile alone for a custom folder', async () => {
+    await withFakeHome('unset', async (home) => {
+      await fsp.writeFile(path.join(home, '.claude.json'), '{}');
+      await patchClaudeGlobalConfig(account, '');
+      expect(fs.existsSync(path.join(home, '.claude', '.claude.json'))).toBe(false);
+    });
+    await withFakeHome('custom', async (home) => {
+      const untouched = [path.join(home, '.claude.json'), path.join(home, '.claude', '.claude.json')];
+      for (const file of untouched) {
+        await fsp.writeFile(file, JSON.stringify({ oauthAccount: { accountUuid: 'uuid-old' } }));
+      }
+      await fsp.mkdir(path.join(home, 'other'), { recursive: true });
+      await patchClaudeGlobalConfig(account, '');
+      expect((await readJson(path.join(home, 'other', '.claude.json'))).oauthAccount).toEqual(account);
+      for (const file of untouched) {
+        expect((await readJson(file)).oauthAccount.accountUuid).toBe('uuid-old');
+      }
+    });
   });
 });

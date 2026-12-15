@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
-import { type OsSecurityBackend, atomicWriteFile } from '@accsw/core';
+import { type OsSecurityBackend, atomicWriteFile, withDirectoryLock } from '@accsw/core';
 import {
   getClaudeCredentialsPath,
   getClaudeGlobalConfigPath,
   getClaudeOAuthKeychainService,
+  getSiblingClaudeGlobalConfigPath,
 } from './paths.js';
 
 export const SHARED_CREDENTIAL_KEYS = new Set([
@@ -171,8 +172,9 @@ export async function writeLiveClaudeCredentials(
   }
 }
 
-export async function readClaudeGlobalConfig(): Promise<Record<string, unknown> | null> {
-  const cfgPath = getClaudeGlobalConfigPath();
+export async function readClaudeGlobalConfig(
+  cfgPath: string = getClaudeGlobalConfigPath(),
+): Promise<Record<string, unknown> | null> {
   const raw = await fsp.readFile(cfgPath, 'utf8').catch(() => null);
   if (!raw) return null;
   try {
@@ -188,7 +190,23 @@ export async function patchClaudeGlobalConfig(
   primaryApiKey?: string,
 ): Promise<void> {
   const cfgPath = getClaudeGlobalConfigPath();
-  const current = (await readClaudeGlobalConfig()) ?? {};
+  await patchClaudeConfigFile(cfgPath, oauthAccount, primaryApiKey);
+  const sibling = getSiblingClaudeGlobalConfigPath(cfgPath);
+  if (!sibling) return;
+  // Best effort: the sibling only caches the account, and Claude Code rewrites it when it next starts there.
+  await withDirectoryLock(
+    `${sibling}.lock`,
+    () => patchClaudeConfigFile(sibling, oauthAccount, primaryApiKey),
+    { timeoutMs: 3000, stalenessMs: 10_000, touchIntervalMs: 3000 },
+  ).catch(() => {});
+}
+
+async function patchClaudeConfigFile(
+  cfgPath: string,
+  oauthAccount: ClaudeOAuthAccountSection | null | undefined,
+  primaryApiKey: string | undefined,
+): Promise<void> {
+  const current = (await readClaudeGlobalConfig(cfgPath)) ?? {};
   const next: Record<string, unknown> = { ...current };
 
   if (oauthAccount !== undefined) {
