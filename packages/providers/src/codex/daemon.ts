@@ -14,6 +14,14 @@ import {
   withFileLock,
 } from '@accsw/core';
 import { parseCodexAuthJson } from './auth.js';
+import {
+  DIR_LINK,
+  contains,
+  isLinkableDir,
+  linkInPlaceOf,
+  linkMissingEntries,
+  mirrorFile,
+} from '../shared-config.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -549,6 +557,143 @@ export async function syncCodexSandboxState(codexHomeDefault: string, sessionHom
   ]);
 }
 
+/**
+ * Codex records the approval of a hooks.json hook under that file's path
+ * (`[hooks.state.'<path>:<event>:<group>:<handler>']`), so approvals given for one file do not
+ * count for a copy of it. Rewrites those keys from one hooks.json path to another.
+ */
+export function moveCodexHookApprovals(toml: string, from: string, to: string): string {
+  // A quote in the new path would end the TOML key early
+  if (/['"]/.test(to)) return toml;
+  const escaped = (p: string) => p.replaceAll('\\', '\\\\');
+  return toml
+    .split('\n')
+    .map((line) =>
+      line.trimStart().startsWith('[hooks.state.')
+        ? line.replaceAll(escaped(from), escaped(to)).replaceAll(from, to)
+        : line,
+    )
+    .join('\n');
+}
+
+// A project table as Codex writes it: the header, then the trust level
+const PROJECT_TRUST =
+  /^(\[projects\.(?:'([^'\r\n]+)'|"((?:[^"\\\r\n]|\\.)+)")\])[ \t]*\r?\n[ \t]*trust_level[ \t]*=[ \t]*"(trusted|untrusted)"/gm;
+const PROJECT_HEADER = /^\[projects\.(?:'([^'\r\n]+)'|"((?:[^"\\\r\n]|\\.)+)")\]/gm;
+
+/**
+ * Codex records a trusted folder in the config.toml of the home it runs in. Adds to `toml` the
+ * folders it does not name: every one `own` (this session home's config) records, and the ones
+ * another session home trusts. An entry `toml` already has wins, so `trust_level = "untrusted"`
+ * in the default home revokes a folder everywhere.
+ */
+export function keepCodexProjectTrust(toml: string, own: string, others: string[]): string {
+  // A second table for one folder would make the file invalid, so leave other notations alone
+  if (/^\s*(\[projects\]|projects\s*=)/m.test(toml)) return toml;
+  const folder = (literal?: string, basic?: string) =>
+    (literal ?? (basic ?? '').replace(/\\(.)/g, '$1')).toLowerCase();
+  const known = new Set([...toml.matchAll(PROJECT_HEADER)].map((m) => folder(m[1], m[2])));
+  const eol = toml.includes('\r\n') ? '\r\n' : '\n';
+  const sources = [{ text: own, anyLevel: true }, ...others.map((text) => ({ text, anyLevel: false }))];
+  let added = '';
+  for (const { text, anyLevel } of sources) {
+    for (const match of text.matchAll(PROJECT_TRUST)) {
+      const name = folder(match[2], match[3]);
+      if (known.has(name) || (!anyLevel && match[4] !== 'trusted')) continue;
+      known.add(name);
+      added += `${eol}${match[1]}${eol}trust_level = "${match[4]}"${eol}`;
+    }
+  }
+  return added ? toml.replace(/(\r?\n)*$/, eol) + added : toml;
+}
+
+/**
+ * Codex reads its user configuration from CODEX_HOME, so a session home needs the default one's:
+ * - config.toml, hooks.json and AGENTS.md always follow the default files, so change settings in
+ *   the default home. A file accsw did not put there is set aside once, not overwritten. The copy
+ *   of config.toml carries the default home's hooks.json approvals over to the session's copy of
+ *   that file; Codex still compares each hook with the hash that was approved. It also keeps
+ *   the folders Codex recorded as trusted in this session home or in a sibling one.
+ * - skills are linked one by one (Codex keeps its own `.system` skills in every home); rules,
+ *   plugin data and each configured marketplace's plugin cache are linked whole. A private cache
+ *   of such a marketplace is set aside: it holds another download of the plugins config.toml
+ *   enables, whose hooks do not match the approved hashes.
+ */
+export async function shareCodexDefaultConfiguration(
+  codexHomeDefault: string,
+  sessionHome: string,
+): Promise<void> {
+  const [realDefault, realSession] = await Promise.all([
+    fs.promises.realpath(codexHomeDefault).catch(() => null),
+    fs.promises.realpath(sessionHome).catch(() => null),
+  ]);
+  if (!realDefault || !realSession) return;
+  if (contains(realDefault, realSession) || contains(realSession, realDefault)) return;
+
+  const hooksFile = (home: string) => path.join(home, 'hooks.json');
+  const follow = (name: string, transform?: (text: string) => string) =>
+    mirrorFile(path.join(codexHomeDefault, name), path.join(sessionHome, name), {
+      authoritative: true,
+      transform,
+    }).catch(() => {});
+  const read = (file: string) => fs.promises.readFile(file, 'utf8').catch(() => '');
+  const own = await read(path.join(sessionHome, 'config.toml'));
+  const siblings = path.dirname(sessionHome);
+  const others = await Promise.all(
+    (await fs.promises.readdir(siblings).catch(() => [] as string[]))
+      .map((name) => path.join(siblings, name))
+      // only the homes accsw gives this configuration to
+      .filter(
+        (home) =>
+          path.resolve(home) !== path.resolve(sessionHome) &&
+          fs.existsSync(path.join(home, '.config.toml.accsw-shared')),
+      )
+      .map((home) => read(path.join(home, 'config.toml'))),
+  );
+  // shortcut: anything else Codex writes to a session config.toml (/model, a notice it marks as seen) lasts until the next launch, merge those tables in if that gets in the way
+  await follow('config.toml', (toml) =>
+    keepCodexProjectTrust(
+      moveCodexHookApprovals(toml, hooksFile(codexHomeDefault), hooksFile(sessionHome)),
+      own,
+      others,
+    ),
+  );
+  await follow('hooks.json');
+  await follow('AGENTS.md');
+
+  const skills = path.join(codexHomeDefault, 'skills');
+  if (await isLinkableDir(skills, realSession)) {
+    const target = path.join(sessionHome, 'skills');
+    await fs.promises.mkdir(target, { recursive: true }).catch(() => {});
+    await linkMissingEntries(skills, target);
+  }
+
+  // Codex also keeps the plugins an account gets from OpenAI's servers in plugins/cache, so only
+  // the caches of the marketplaces config.toml names are shared, one link each.
+  const toml = await fs.promises
+    .readFile(path.join(codexHomeDefault, 'config.toml'), 'utf8')
+    .catch(() => '');
+  const caches = [...toml.matchAll(/^\s*\[marketplaces\.(?:"([^"]+)"|'([^']+)'|([\w-]+))\]/gm)]
+    .map((match) => match[1] ?? match[2] ?? match[3] ?? '')
+    .filter((name) => /^[\w@-][\w.@-]*$/.test(name))
+    .map((name) => path.join('plugins', 'cache', name));
+  for (const rel of ['rules', path.join('plugins', 'data'), ...caches]) {
+    const source = path.join(codexHomeDefault, rel);
+    const target = path.join(sessionHome, rel);
+    if (!(await isLinkableDir(source, realSession))) continue;
+    // Never reach through a link into another home
+    const parent = await fs.promises.realpath(path.dirname(target)).catch(() => null);
+    if (parent && !contains(realSession, parent)) continue;
+    const existing = await fs.promises.lstat(target).catch(() => null);
+    if (!existing) {
+      await fs.promises.mkdir(path.dirname(target), { recursive: true }).catch(() => {});
+      await fs.promises.symlink(source, target, DIR_LINK).catch(() => {});
+    } else if (existing.isDirectory() && caches.includes(rel)) {
+      await linkInPlaceOf(source, target, path.join(sessionHome, 'plugins'));
+    }
+  }
+}
+
 export async function launchCodexSession(opts: {
   home: string;
   accountId: string;
@@ -577,11 +722,7 @@ export async function launchCodexSession(opts: {
   const lockPath = getCodexSessionLockPath(opts.home, opts.accountId);
   const activePath = path.join(sessionHome, 'session-active.json');
 
-  const defaultConfigToml = path.join(opts.codexHomeDefault, 'config.toml');
-  const sessionConfigToml = path.join(sessionHome, 'config.toml');
-  if (fs.existsSync(defaultConfigToml) && !fs.existsSync(sessionConfigToml)) {
-    await fs.promises.copyFile(defaultConfigToml, sessionConfigToml).catch(() => {});
-  }
+  await shareCodexDefaultConfiguration(opts.codexHomeDefault, sessionHome).catch(() => {});
   await syncCodexSandboxState(opts.codexHomeDefault, sessionHome).catch(() => {});
 
   const exe = opts.executable ?? (await resolveCodexExecutable(opts.codexHomeDefault)) ?? 'codex';

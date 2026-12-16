@@ -15,6 +15,7 @@ import {
   patchClaudeGlobalConfig,
   prepareClaudeSessionDir,
   refreshClaudeWithGate,
+  syncClaudeProjectMemory,
 } from '../../packages/providers/src/index.js';
 
 function makeClaudeCreds(access: string, refresh: string, extra: Record<string, unknown> = {}) {
@@ -882,6 +883,155 @@ describe('Claude session shared configuration', () => {
     await fsp.writeFile(path.join(sessionDir, 'agents'), 'PROFILE_ONLY\n', 'utf8');
     await fx.prepare();
     expect(await fsp.readFile(path.join(sessionDir, 'agents'), 'utf8')).toBe('PROFILE_ONLY\n');
+  });
+});
+
+describe('Claude session project memory', () => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  let seq = 0;
+
+  async function fixture() {
+    const base = path.join(getAccswHome(), `claude-memory-${++seq}`);
+    const main = path.join(base, 'user-home', '.claude');
+    const session = path.join(base, 'session');
+    const note = (home: string, name: string, project = 'D--work') =>
+      path.join(home, 'projects', project, 'memory', name);
+    const put = async (file: string, text: string) => {
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, text, 'utf8');
+    };
+    const read = (file: string) => fsp.readFile(file, 'utf8').catch(() => null);
+    const sync = (cwd = path.join(base, 'elsewhere')) => syncClaudeProjectMemory(session, main, cwd);
+    // the trashed versions of a note, oldest first
+    const trashed = async (home: string, name: string, project = 'D--work') => {
+      const dir = path.join(home, '.accsw-memory-trash', project);
+      const files = (await fsp.readdir(dir).catch(() => [])).filter((f) => f.endsWith(`-${name}`));
+      return Promise.all(files.sort().map((f) => fsp.readFile(path.join(dir, f), 'utf8')));
+    };
+    await fsp.mkdir(path.join(main, 'projects'), { recursive: true });
+    await fsp.mkdir(path.join(session, 'projects', 'D--work'), { recursive: true });
+    return { base, main, session, note, put, read, sync, trashed };
+  }
+
+  it('exchanges the notes of the projects the session dir has opened', async () => {
+    const { base, main, session, note, put, read, sync } = await fixture();
+    await put(note(main, 'from-default.md'), 'D\n');
+    await put(note(session, 'from-session.md'), 'S\n');
+    await put(note(main, 'other.md', 'D--never-opened'), 'X\n');
+    const repo = path.join(base, 'repo');
+    const repoProject = repo.replace(/[^a-zA-Z0-9]/g, '-');
+    await put(note(main, 'repo.md', repoProject), 'R\n');
+
+    await sync(path.join(repo, 'packages', 'app'));
+
+    expect(await read(note(session, 'from-default.md'))).toBe('D\n');
+    expect(await read(note(main, 'from-session.md'))).toBe('S\n');
+    expect(await read(note(session, 'other.md', 'D--never-opened'))).toBeNull();
+    // the project of the working directory, named after the repository root above it
+    expect(await read(note(session, 'repo.md', repoProject))).toBe('R\n');
+  });
+
+  it('passes on an edit and a deletion, and keeps the deleted note in the trash', async () => {
+    const { main, session, note, put, read, sync, trashed } = await fixture();
+    await put(note(main, 'a.md'), 'A1\n');
+    await put(note(main, 'b.md'), 'B1\n');
+    await sync();
+    expect(await read(note(session, 'b.md'))).toBe('B1\n');
+
+    await put(note(session, 'a.md'), 'A2\n');
+    await fsp.rm(note(main, 'b.md'));
+    await sync();
+
+    expect(await read(note(main, 'a.md'))).toBe('A2\n');
+    expect(await read(note(session, 'b.md'))).toBeNull();
+    expect(await trashed(session, 'b.md')).toEqual(['B1\n']);
+    // the deleted note does not come back
+    await sync();
+    expect(await read(note(main, 'b.md'))).toBeNull();
+    expect(await read(note(session, 'b.md'))).toBeNull();
+
+    // a deletion in the session dir reaches the default profile the same way
+    await fsp.rm(note(session, 'a.md'));
+    await sync();
+    expect(await read(note(main, 'a.md'))).toBeNull();
+    expect(await trashed(main, 'a.md')).toEqual(['A2\n']);
+  });
+
+  it('merges MEMORY.md lines added on both sides and drops a line one side removed', async () => {
+    const { main, session, note, put, read, sync } = await fixture();
+    await put(note(main, 'MEMORY.md'), '- [A](a.md)\n- [B](b.md)\n');
+    await sync();
+
+    await put(note(main, 'MEMORY.md'), '- [A](a.md)\n- [B](b.md)\n- [C](c.md)\n');
+    await put(note(session, 'MEMORY.md'), '- [A](a.md)\n- [D](d.md)\n');
+    await sync();
+
+    const merged = '- [A](a.md)\n- [C](c.md)\n- [D](d.md)\n';
+    expect(await read(note(main, 'MEMORY.md'))).toBe(merged);
+    expect(await read(note(session, 'MEMORY.md'))).toBe(merged);
+
+    // one side empties the index while the other adds to it
+    await put(note(main, 'MEMORY.md'), '');
+    await put(note(session, 'MEMORY.md'), `${merged}- [E](e.md)\n`);
+    await sync();
+    expect(await read(note(main, 'MEMORY.md'))).toBe('- [E](e.md)\n');
+    expect(await read(note(session, 'MEMORY.md'))).toBe('- [E](e.md)\n');
+  });
+
+  it('keeps the newer text of a note edited on both sides, and an edit over a deletion', async () => {
+    const { main, session, note, put, read, sync, trashed } = await fixture();
+    await put(note(main, 'both.md'), 'v1\n');
+    await put(note(main, 'gone.md'), 'g1\n');
+    await sync();
+
+    await put(note(main, 'both.md'), 'older edit\n');
+    const before = new Date(Date.now() - 60_000);
+    await fsp.utimes(note(main, 'both.md'), before, before);
+    await put(note(session, 'both.md'), 'newer edit\n');
+    await put(note(main, 'gone.md'), 'g2\n');
+    await fsp.rm(note(session, 'gone.md'));
+    await sync();
+
+    expect(await read(note(main, 'both.md'))).toBe('newer edit\n');
+    // the text that lost is kept
+    expect(await trashed(main, 'both.md')).toEqual(['older edit\n']);
+    expect(await read(note(session, 'gone.md'))).toBe('g2\n');
+    expect(await read(note(main, 'gone.md'))).toBe('g2\n');
+  });
+
+  it('restores a memory folder that went missing instead of deleting its notes', async () => {
+    const { main, session, note, put, read, sync } = await fixture();
+    await put(note(main, 'a.md'), 'A\n');
+    await sync();
+    await fsp.rm(path.dirname(note(session, 'a.md')), { recursive: true });
+    await sync();
+
+    expect(await read(note(main, 'a.md'))).toBe('A\n');
+    expect(await read(note(session, 'a.md'))).toBe('A\n');
+    expect(fs.existsSync(path.join(main, '.accsw-memory-trash'))).toBe(false);
+  });
+
+  it('deletes nothing after its record of the last sync is damaged', async () => {
+    const { main, session, note, put, read, sync } = await fixture();
+    await put(note(main, 'a.md'), 'A\n');
+    await sync();
+    await fsp.writeFile(path.join(session, '.accsw-memory-sync.json'), '{"notes":null,"indexes":7}');
+    await fsp.rm(note(session, 'a.md'));
+    await sync();
+
+    expect(await read(note(main, 'a.md'))).toBe('A\n');
+    expect(await read(note(session, 'a.md'))).toBe('A\n');
+    expect(fs.existsSync(path.join(main, '.accsw-memory-trash'))).toBe(false);
+  });
+
+  it('leaves a projects folder shared with the default profile alone', async () => {
+    const { main, session, note, put, sync } = await fixture();
+    await fsp.rm(path.join(session, 'projects'), { recursive: true });
+    await fsp.symlink(path.join(main, 'projects'), path.join(session, 'projects'), linkType);
+    await put(note(main, 'a.md'), 'A\n');
+    await sync();
+
+    expect(fs.existsSync(path.join(session, '.accsw-memory-sync.json'))).toBe(false);
   });
 });
 
