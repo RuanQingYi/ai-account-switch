@@ -676,6 +676,215 @@ describe('Claude session default instructions (Claude Code >= 2.1.347)', () => {
   });
 });
 
+describe('Claude session shared configuration', () => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  let seq = 0;
+
+  async function fixture() {
+    const base = path.join(getAccswHome(), `claude-share-${++seq}`);
+    const defaultHome = path.join(base, 'user-home', '.claude');
+    await fsp.mkdir(defaultHome, { recursive: true });
+    const account = {
+      id: `share-${seq}`,
+      provider: 'claude' as const,
+      slot: 1,
+      email: 'share@example.com',
+      authMethod: 'api_key',
+      externalIds: {},
+      addedAt: '2026-12-01T00:00:00Z',
+    };
+    const home = path.join(base, 'accsw');
+    const prepare = (sourceHome: string = defaultHome) =>
+      prepareClaudeSessionDir({
+        home,
+        account,
+        payload: { credentialsRaw: 'sk-ant-api03-share000000' },
+        shareHistory: false,
+        liveCredentialsRaw: null,
+        sourceHome,
+      });
+    // An empty session dir, as a run before any default configuration existed leaves it
+    const emptySession = () => prepare(path.join(base, 'no-such-default'));
+    const put = async (root: string, file: string, text: string) => {
+      await fsp.mkdir(path.dirname(path.join(root, file)), { recursive: true });
+      await fsp.writeFile(path.join(root, file), text, 'utf8');
+    };
+    return { base, defaultHome, home, prepare, emptySession, put };
+  }
+  const isLink = async (p: string) => (await fsp.lstat(p)).isSymbolicLink();
+  const setMtime = (file: string, offsetMs: number) => {
+    const when = new Date(Date.now() + offsetMs);
+    return fsp.utimes(file, when, when);
+  };
+
+  it('copies the default settings and links the default skills, agents and plugins', async () => {
+    const fx = await fixture();
+    await fx.put(fx.defaultHome, 'settings.json', '{"env":{"A":"1"}}\n');
+    await fx.put(fx.defaultHome, 'skills/alpha/SKILL.md', 'ALPHA\n');
+    await fx.put(fx.defaultHome, 'agents/reviewer.md', 'REVIEWER\n');
+    await fx.put(fx.defaultHome, 'plugins/installed_plugins.json', '{"version":2}\n');
+
+    const sessionDir = await fx.prepare();
+    expect(await isLink(path.join(sessionDir, 'settings.json'))).toBe(false);
+    expect(await fsp.readFile(path.join(sessionDir, 'settings.json'), 'utf8')).toBe(
+      '{"env":{"A":"1"}}\n',
+    );
+    for (const name of ['skills', 'agents', 'plugins']) {
+      expect(await isLink(path.join(sessionDir, name))).toBe(true);
+    }
+    expect(await fsp.readFile(path.join(sessionDir, 'skills', 'alpha', 'SKILL.md'), 'utf8')).toBe(
+      'ALPHA\n',
+    );
+    expect(
+      await fsp.readFile(path.join(sessionDir, 'plugins', 'installed_plugins.json'), 'utf8'),
+    ).toBe('{"version":2}\n');
+    // Entries the default home lacks are not invented
+    for (const name of ['commands', 'output-styles', 'keybindings.json']) {
+      expect(fs.existsSync(path.join(sessionDir, name))).toBe(false);
+    }
+
+    // A second run changes nothing, and a new default skill shows through the link
+    await fx.put(fx.defaultHome, 'skills/beta/SKILL.md', 'BETA\n');
+    await fx.prepare();
+    expect(await isLink(path.join(sessionDir, 'skills'))).toBe(true);
+    expect(await fsp.readFile(path.join(sessionDir, 'skills', 'beta', 'SKILL.md'), 'utf8')).toBe(
+      'BETA\n',
+    );
+  });
+
+  it('keeps its copy of a default file in step and never replaces a file the user made', async () => {
+    const fx = await fixture();
+    const source = path.join(fx.defaultHome, 'settings.json');
+    await fx.put(fx.defaultHome, 'settings.json', 'V1\n');
+    const sessionDir = await fx.prepare();
+    const copy = path.join(sessionDir, 'settings.json');
+    const stamp = path.join(sessionDir, '.settings.json.accsw-shared');
+    expect(await fsp.readFile(copy, 'utf8')).toBe('V1\n');
+    expect(fs.existsSync(stamp)).toBe(true);
+
+    // An untouched copy follows the default file even when that one is older (a restored backup)
+    await fsp.writeFile(source, 'V2\n', 'utf8');
+    await setMtime(source, -3_600_000);
+    await fx.prepare();
+    expect(await fsp.readFile(copy, 'utf8')).toBe('V2\n');
+
+    // A copy changed in the session stays until the default file is newer than it
+    await fsp.writeFile(copy, 'SESSION\n', 'utf8');
+    await fx.prepare();
+    expect(await fsp.readFile(copy, 'utf8')).toBe('SESSION\n');
+    await fsp.writeFile(source, 'V3\n', 'utf8');
+    await setMtime(source, 3_600_000);
+    await fx.prepare();
+    expect(await fsp.readFile(copy, 'utf8')).toBe('V3\n');
+    expect(await fsp.readFile(source, 'utf8')).toBe('V3\n');
+
+    // A file the user put there has no stamp and is never replaced
+    const other = await fixture();
+    const ownDir = await other.emptySession();
+    await fx.put(ownDir, 'settings.json', 'OWN\n');
+    await fx.put(other.defaultHome, 'settings.json', 'V1\n');
+    await setMtime(path.join(other.defaultHome, 'settings.json'), 3_600_000);
+    await other.prepare();
+    expect(await fsp.readFile(path.join(ownDir, 'settings.json'), 'utf8')).toBe('OWN\n');
+    expect(fs.existsSync(path.join(ownDir, '.settings.json.accsw-shared'))).toBe(false);
+  });
+
+  it('adds a link for each default skill that an existing skills directory lacks', async () => {
+    const fx = await fixture();
+    const sessionDir = await fx.emptySession();
+    const skills = path.join(sessionDir, 'skills');
+    await fx.put(sessionDir, 'skills/synced/own.txt', 'SYNCED\n');
+    await fx.put(sessionDir, 'skills/alpha/SKILL.md', 'SESSION_ALPHA\n');
+    const elsewhere = path.join(fx.base, 'elsewhere');
+    await fsp.mkdir(elsewhere, { recursive: true });
+    await fsp.symlink(elsewhere, path.join(skills, 'gamma'), linkType);
+
+    await fx.put(fx.defaultHome, 'skills/alpha/SKILL.md', 'DEFAULT_ALPHA\n');
+    await fx.put(fx.defaultHome, 'skills/beta/SKILL.md', 'BETA\n');
+    await fx.put(fx.defaultHome, 'skills/.trash/old/SKILL.md', 'OLD\n');
+    await fx.put(fx.defaultHome, 'skills/NOTE.md', 'NOTE\n');
+
+    await fx.prepare();
+    expect(await isLink(skills)).toBe(false);
+    expect(await isLink(path.join(skills, 'beta'))).toBe(true);
+    expect(await fsp.readFile(path.join(skills, 'beta', 'SKILL.md'), 'utf8')).toBe('BETA\n');
+    expect(await fsp.readFile(path.join(skills, 'NOTE.md'), 'utf8')).toBe('NOTE\n');
+    expect(await isLink(path.join(skills, 'alpha'))).toBe(false);
+    expect(await fsp.readFile(path.join(skills, 'alpha', 'SKILL.md'), 'utf8')).toBe(
+      'SESSION_ALPHA\n',
+    );
+    expect(await fsp.readFile(path.join(skills, 'synced', 'own.txt'), 'utf8')).toBe('SYNCED\n');
+    expect(fs.existsSync(path.join(skills, '.trash'))).toBe(false);
+
+    // A default skill that is removed takes its link along; other links and folders stay
+    await fsp.rm(path.join(fx.defaultHome, 'skills', 'beta'), { recursive: true });
+    await fx.prepare();
+    expect((await fsp.readdir(skills)).sort()).toEqual(['NOTE.md', 'alpha', 'gamma', 'synced']);
+    expect(await isLink(path.join(skills, 'gamma'))).toBe(true);
+    expect(fs.existsSync(elsewhere)).toBe(true);
+  });
+
+  it('sets aside a plugins directory without a plugin index and links the default one', async () => {
+    const fx = await fixture();
+    const sessionDir = await fx.emptySession();
+    await fx.put(sessionDir, 'plugins/synced/own.txt', 'SYNCED\n');
+    await fx.put(fx.defaultHome, 'plugins/installed_plugins.json', '{"version":2}\n');
+    await fx.put(fx.defaultHome, 'plugins/cache/p/1.0.0/plugin.json', '{}\n');
+
+    await fx.prepare();
+    const plugins = path.join(sessionDir, 'plugins');
+    expect(await isLink(plugins)).toBe(true);
+    expect(await fsp.readFile(path.join(plugins, 'installed_plugins.json'), 'utf8')).toBe(
+      '{"version":2}\n',
+    );
+    const aside = (await fsp.readdir(sessionDir)).filter((n) => n.startsWith('plugins.before-shared-'));
+    expect(aside).toHaveLength(1);
+    expect(await fsp.readFile(path.join(sessionDir, aside[0], 'synced', 'own.txt'), 'utf8')).toBe(
+      'SYNCED\n',
+    );
+    expect(fs.existsSync(path.join(fx.defaultHome, 'plugins', 'synced'))).toBe(false);
+
+    await fx.prepare();
+    expect((await fsp.readdir(sessionDir)).filter((n) => n.startsWith('plugins'))).toHaveLength(2);
+  });
+
+  it('keeps a plugins directory that has its own plugin index', async () => {
+    const fx = await fixture();
+    const sessionDir = await fx.emptySession();
+    await fx.put(sessionDir, 'plugins/installed_plugins.json', '{"own":true}\n');
+    await fx.put(fx.defaultHome, 'plugins/installed_plugins.json', '{"version":2}\n');
+    await fx.put(fx.defaultHome, 'plugins/cache/p/1.0.0/plugin.json', '{}\n');
+
+    await fx.prepare();
+    const plugins = path.join(sessionDir, 'plugins');
+    expect(await isLink(plugins)).toBe(false);
+    expect(await fsp.readdir(plugins)).toEqual(['installed_plugins.json']);
+    expect(await fsp.readFile(path.join(plugins, 'installed_plugins.json'), 'utf8')).toBe(
+      '{"own":true}\n',
+    );
+  });
+
+  it('shares nothing from entries of the wrong type or that lead back to the session', async () => {
+    const fx = await fixture();
+    const sessionDir = await fx.emptySession();
+    const names = (await fsp.readdir(sessionDir)).sort();
+
+    await fsp.mkdir(path.join(fx.defaultHome, 'settings.json'));
+    await fsp.writeFile(path.join(fx.defaultHome, 'skills'), 'not a directory', 'utf8');
+    await fsp.symlink(sessionDir, path.join(fx.defaultHome, 'agents'), linkType);
+    await fsp.symlink(fx.home, path.join(fx.defaultHome, 'commands'), linkType);
+    await fx.prepare();
+    expect((await fsp.readdir(sessionDir)).sort()).toEqual(names);
+
+    // An existing link or file in the session is the user's choice
+    await fsp.unlink(path.join(fx.defaultHome, 'agents'));
+    await fx.put(fx.defaultHome, 'agents/reviewer.md', 'REVIEWER\n');
+    await fsp.writeFile(path.join(sessionDir, 'agents'), 'PROFILE_ONLY\n', 'utf8');
+    await fx.prepare();
+    expect(await fsp.readFile(path.join(sessionDir, 'agents'), 'utf8')).toBe('PROFILE_ONLY\n');
+  });
+});
+
 describe('Claude account metadata when a shell sets CLAUDE_CONFIG_DIR to the default folder', () => {
   let seq = 0;
   const account = { accountUuid: 'uuid-new', emailAddress: 'new@example.com' };
