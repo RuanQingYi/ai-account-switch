@@ -1,5 +1,4 @@
 import { spawn } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -8,6 +7,7 @@ import {
   atomicWriteFile,
   ensurePrivateDir,
   getAccountSessionDir,
+  withFileLock,
 } from '@accsw/core';
 import {
   type ClaudeSlotPayload,
@@ -16,6 +16,16 @@ import {
   readLiveClaudeCredentials,
 } from './credentials.js';
 import { getDefaultClaudeConfigHome, getDefaultClaudeGlobalConfigPath } from './paths.js';
+import {
+  DIR_LINK,
+  contains,
+  isLinkableDir,
+  isMissing,
+  linkInPlaceOf,
+  linkMissingEntries,
+  mirrorFile,
+  sha256,
+} from '../shared-config.js';
 
 export interface ClaudeSessionOptions {
   home: string;
@@ -103,22 +113,10 @@ export async function prepareClaudeSessionDir(opts: {
   const sourceHome = path.resolve(opts.sourceHome ?? getDefaultClaudeConfigHome());
   await restoreDefaultInstructions(sessionDir, sourceHome);
   await shareDefaultConfiguration(sessionDir, sourceHome);
+  await syncClaudeProjectMemory(sessionDir, sourceHome).catch(() => {});
 
   return sessionDir;
 }
-
-const DIR_LINK = process.platform === 'win32' ? 'junction' : 'dir';
-
-const isMissing = (p: string) =>
-  fsp.lstat(p).then(
-    () => false,
-    (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
-  );
-
-const contains = (parent: string, child: string) => {
-  const rel = path.relative(parent, child);
-  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-};
 
 // Claude Code >= 2.1.347 no longer loads ~/.claude/CLAUDE.md and ~/.claude/rules when
 // CLAUDE_CONFIG_DIR is set, so point the session dir back at them. Only missing entries
@@ -177,7 +175,8 @@ const SHARED_CONFIG_DIRS = ['skills', 'agents', 'commands', 'output-styles', 'pl
 //   lacks, and an existing `plugins` without a plugin index is set aside and linked whole, because
 //   an index copied beside a shared plugin cache would drift from it.
 // Nothing else that already exists is replaced. Auto memory (projects/<project>/memory) is not
-// linked: Claude Code refuses to write notes through a link that leaves the session dir.
+// linked: Claude Code refuses to write notes through a link that leaves the session dir. It is
+// synchronised instead, see syncClaudeProjectMemory.
 async function shareDefaultConfiguration(sessionDir: string, sourceHome: string): Promise<void> {
   const [realSource, realSession] = await Promise.all([
     fsp.realpath(sourceHome).catch(() => null),
@@ -193,10 +192,7 @@ async function shareDefaultConfiguration(sessionDir: string, sourceHome: string)
   for (const name of SHARED_CONFIG_DIRS) {
     const source = path.join(sourceHome, name);
     const target = path.join(sessionDir, name);
-    const realDir = await fsp.realpath(source).catch(() => null);
-    if (!realDir || !(await fsp.stat(source).catch(() => null))?.isDirectory()) continue;
-    // A link that resolves into or above the session dir would loop back on itself
-    if (contains(realDir, realSession) || contains(realSession, realDir)) continue;
+    if (!(await isLinkableDir(source, realSession))) continue;
 
     const existing = await fsp.lstat(target).catch(() => null);
     if (!existing) {
@@ -207,61 +203,195 @@ async function shareDefaultConfiguration(sessionDir: string, sourceHome: string)
       existing.isDirectory() &&
       (await isMissing(path.join(target, 'installed_plugins.json')))
     ) {
-      const aside = `${target}.before-shared-${Date.now()}`;
-      if (await fsp.rename(target, aside).then(() => true, () => false)) {
-        await fsp
-          .symlink(source, target, DIR_LINK)
-          .catch(() => fsp.rename(aside, target).catch(() => {}));
+      await linkInPlaceOf(source, target);
+    }
+  }
+}
+
+const MEMORY_STATE = '.accsw-memory-sync.json';
+const MEMORY_TRASH = '.accsw-memory-trash';
+const MEMORY_INDEX = 'MEMORY.md';
+
+interface MemorySyncState {
+  /** `<project>/<note>` -> hash of the note at the last sync */
+  notes: Record<string, string>;
+  /** `<project>` -> text of its MEMORY.md at the last sync */
+  indexes: Record<string, string>;
+}
+
+const listOrNull = (dir: string) =>
+  fsp.readdir(dir, { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+
+const readOrNull = (file: string) =>
+  fsp.readFile(file).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+
+// MEMORY.md is the index every home appends a line to: keep the lines of both sides, except a line
+// that was there at the last sync and that one side has since removed.
+function mergeMemoryIndex(base: string, ours: string, theirs: string): string {
+  const lines = (text: string) => {
+    const body = text.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+    return body ? body.split('\n') : [];
+  };
+  const was = new Set(lines(base));
+  const a = new Set(lines(ours));
+  const b = new Set(lines(theirs));
+  const removed = (line: string) => line !== '' && was.has(line) && !(a.has(line) && b.has(line));
+  const merged = [...lines(ours), ...lines(theirs).filter((line) => !a.has(line))];
+  return `${merged.filter((line) => !removed(line)).join('\n')}\n`;
+}
+
+// Moves a note into `trash`; the time in its name keeps earlier versions of the same note.
+async function trashNote(file: string, trash: string): Promise<void> {
+  await fsp.mkdir(trash, { recursive: true });
+  await fsp.rename(file, path.join(trash, `${Date.now()}-${path.basename(file)}`));
+}
+
+// Makes one side's copy of a note match the outcome.
+async function settleNote(
+  file: string,
+  current: Buffer | null,
+  keep: Buffer | null,
+  trash: string,
+): Promise<void> {
+  if (keep) {
+    if (!current?.equals(keep)) await atomicWriteFile(file, keep, 0o600);
+  } else if (current) {
+    await trashNote(file, trash);
+  }
+}
+
+/**
+ * Auto memory (projects/<project>/memory) cannot be linked (see above), so the session dir and the
+ * default profile exchange notes each time a session starts and ends. The hash of every note at
+ * the last sync tells which side changed it: the change, a deletion included, goes to the other
+ * side. A note changed on both sides keeps its newer text; MEMORY.md gets a line merge. Nothing is
+ * erased: a note that is deleted, or that loses to a newer edit, is moved to `.accsw-memory-trash`
+ * on the side that had it.
+ * Only the projects this session dir has opened are synchronised, plus the one for `cwd`.
+ */
+export async function syncClaudeProjectMemory(
+  sessionDir: string,
+  sourceHome: string,
+  cwd: string = process.cwd(),
+): Promise<void> {
+  const mainProjects = path.join(sourceHome, 'projects');
+  const ownProjects = path.join(sessionDir, 'projects');
+  const [realMain, realOwn] = await Promise.all([
+    fsp.realpath(mainProjects).catch(() => null),
+    fsp.realpath(ownProjects).catch(() => null),
+  ]);
+  // Shared history links the two project folders: one memory, nothing to synchronise
+  if (!realMain || !realOwn || realMain === realOwn) return;
+
+  // Every session dir exchanges notes with the same default profile: one at a time
+  await withFileLock(path.join(path.dirname(sessionDir), '.memory-sync.lock'), () =>
+    exchangeProjectMemory(sessionDir, sourceHome, cwd),
+  );
+}
+
+async function exchangeProjectMemory(
+  sessionDir: string,
+  sourceHome: string,
+  cwd: string,
+): Promise<void> {
+  const mainProjects = path.join(sourceHome, 'projects');
+  const ownProjects = path.join(sessionDir, 'projects');
+  const projects = new Set(
+    ((await listOrNull(ownProjects)) ?? []).filter((e) => e.isDirectory()).map((e) => e.name),
+  );
+  // A project this session dir has not opened yet has no folder here. Claude Code names it after
+  // the working directory, or after the repository root above it.
+  const known = new Set([...projects].map((name) => name.toLowerCase()));
+  for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+    const name = dir.replace(/[^a-zA-Z0-9]/g, '-');
+    if (
+      !known.has(name.toLowerCase()) &&
+      !(await isMissing(path.join(mainProjects, name, 'memory')))
+    ) {
+      projects.add(name);
+    }
+    if (dir === path.dirname(dir)) break;
+  }
+
+  const statePath = path.join(sessionDir, MEMORY_STATE);
+  const last: MemorySyncState = { notes: {}, indexes: {} };
+  try {
+    const saved = JSON.parse(await fsp.readFile(statePath, 'utf8')) as Partial<MemorySyncState>;
+    if (saved?.notes && typeof saved.notes === 'object') last.notes = saved.notes;
+    if (saved?.indexes && typeof saved.indexes === 'object') last.indexes = saved.indexes;
+  } catch {
+    // no usable earlier sync: every note is new to the other side
+  }
+  const next: MemorySyncState = { notes: {}, indexes: {} };
+
+  for (const project of projects) {
+    const mainDir = path.join(mainProjects, project, 'memory');
+    const ownDir = path.join(ownProjects, project, 'memory');
+    const [mainList, ownList] = await Promise.all([listOrNull(mainDir), listOrNull(ownDir)]);
+    if (!mainList && !ownList) continue;
+    const [realMainDir, realOwnDir] = await Promise.all([
+      fsp.realpath(mainDir).catch(() => null),
+      fsp.realpath(ownDir).catch(() => null),
+    ]);
+    if (realMainDir && realMainDir === realOwnDir) continue;
+    const mainTrash = path.join(sourceHome, MEMORY_TRASH, project);
+    const ownTrash = path.join(sessionDir, MEMORY_TRASH, project);
+
+    const names = new Set(
+      [...(mainList ?? []), ...(ownList ?? [])]
+        .filter((e) => e.isFile() && !e.name.startsWith('.'))
+        .map((e) => e.name),
+    );
+    for (const name of names) {
+      const key = `${project}/${name}`;
+      try {
+        const mainFile = path.join(mainDir, name);
+        const ownFile = path.join(ownDir, name);
+        const [mainText, ownText] = await Promise.all([readOrNull(mainFile), readOrNull(ownFile)]);
+        const mainHash = mainText ? sha256(mainText) : null;
+        const ownHash = ownText ? sha256(ownText) : null;
+        // A missing folder says nothing about its notes: only a note gone from a folder that is
+        // still there counts as deleted.
+        const was = mainList && ownList ? (last.notes[key] ?? null) : null;
+
+        let keep: Buffer | null;
+        if (mainHash === ownHash || ownHash === was) keep = mainText;
+        else if (mainHash === was) keep = ownText;
+        else if (!mainText || !ownText) keep = mainText ?? ownText; // edited here, deleted there
+        else if (name === MEMORY_INDEX) {
+          keep = Buffer.from(
+            mergeMemoryIndex(last.indexes[project] ?? '', mainText.toString(), ownText.toString()),
+          );
+        } else {
+          // shortcut: a note edited on both sides keeps the newer text and the older one goes to the trash, merge them if notes get lost that way
+          const [mainStat, ownStat] = await Promise.all([fsp.stat(mainFile), fsp.stat(ownFile)]);
+          const ownWins = ownStat.mtimeMs > mainStat.mtimeMs;
+          keep = ownWins ? ownText : mainText;
+          await trashNote(ownWins ? mainFile : ownFile, ownWins ? mainTrash : ownTrash);
+        }
+
+        await settleNote(mainFile, mainText, keep, mainTrash);
+        await settleNote(ownFile, ownText, keep, ownTrash);
+        if (keep) {
+          next.notes[key] = sha256(keep);
+          if (name === MEMORY_INDEX) next.indexes[project] = keep.toString();
+        }
+      } catch {
+        // A note that cannot be read or written waits for the next sync, with what was known of it
+        const hash = last.notes[key];
+        if (hash) next.notes[key] = hash;
+        const index = last.indexes[project];
+        if (name === MEMORY_INDEX && index !== undefined) next.indexes[project] = index;
       }
     }
   }
-}
-
-const sha256 = (data: Uint8Array) => crypto.createHash('sha256').update(data).digest('hex');
-
-async function mirrorFile(source: string, target: string): Promise<void> {
-  const from = await fsp.stat(source).catch(() => null);
-  if (!from?.isFile()) return;
-  const data = await fsp.readFile(source);
-  const stamp = path.join(path.dirname(target), `.${path.basename(target)}.accsw-shared`);
-  const to = await fsp.lstat(target).catch(() => null);
-  if (to) {
-    if (!to.isFile()) return;
-    const [current, copied] = await Promise.all([
-      fsp.readFile(target),
-      fsp.readFile(stamp, 'utf8').catch(() => null),
-    ]);
-    if (copied === null || current.equals(data)) return;
-    if (copied.trim() !== sha256(current) && to.mtimeMs >= from.mtimeMs) return;
-  }
-  await atomicWriteFile(target, data, 0o600);
-  await atomicWriteFile(stamp, `${sha256(data)}\n`, 0o600);
-}
-
-async function linkMissingEntries(source: string, target: string): Promise<void> {
-  const entries = await fsp.readdir(source, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    if (entry.name.startsWith('.')) continue;
-    const from = path.join(source, entry.name);
-    const to = path.join(target, entry.name);
-    const kind = await fsp.stat(from).catch(() => null);
-    if (kind?.isDirectory()) {
-      if (await isMissing(to)) await fsp.symlink(from, to, DIR_LINK).catch(() => {});
-    } else if (kind?.isFile() && (await isMissing(to))) {
-      await fsp.copyFile(from, to).catch(() => {});
-    }
-  }
-
-  // Drop a link into the default directory once its entry is gone
-  const names = new Set(entries.map((entry) => entry.name));
-  for (const entry of await fsp.readdir(target, { withFileTypes: true }).catch(() => [])) {
-    if (!entry.isSymbolicLink() || names.has(entry.name)) continue;
-    const link = path.join(target, entry.name);
-    const linked = await fsp.readlink(link).catch(() => null);
-    if (linked && path.relative(source, path.dirname(path.resolve(target, linked))) === '') {
-      await fsp.unlink(link).catch(() => {});
-    }
-  }
+  await atomicWriteFile(statePath, `${JSON.stringify(next)}\n`, 0o600);
 }
 
 export async function launchClaudeSession(opts: ClaudeSessionOptions): Promise<number> {
@@ -283,7 +413,14 @@ export async function launchClaudeSession(opts: ClaudeSessionOptions): Promise<n
     ...process.env,
     CLAUDE_CONFIG_DIR: sessionDir,
   };
-  return await spawnPassThrough(bin, opts.args, env);
+  try {
+    return await spawnPassThrough(bin, opts.args, env);
+  } finally {
+    // Notes written during the session reach the default profile without waiting for a next launch
+    await syncClaudeProjectMemory(sessionDir, path.resolve(getDefaultClaudeConfigHome())).catch(
+      () => {},
+    );
+  }
 }
 
 function spawnPassThrough(bin: string, args: string[], env: NodeJS.ProcessEnv): Promise<number> {
