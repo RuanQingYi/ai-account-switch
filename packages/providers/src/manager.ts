@@ -51,10 +51,13 @@ import {
 } from './antigravity/index.js';
 import { parseAgyCredential, readLiveAgyCredential } from './antigravity/storage.js';
 import {
+  type ClaudeSlotPayload,
   extractClaudeOAuthData,
+  isFresherClaudeLogin,
   looksLikeClaudeApiKey,
   readClaudeGlobalConfig,
   readLiveClaudeCredentials,
+  withClaudeOAuthFrom,
 } from './claude/credentials.js';
 import { ClaudeAdapter } from './claude/index.js';
 import {
@@ -729,18 +732,40 @@ export class AccountSwitchManager {
           }
         }
 
+        if (provider === 'claude' && !borrowedFromSibling) {
+          // An isolated session may hold the only working copy; refreshing the vault one would spend a dead token
+          const adopted = await this.claude.adoptFresherSessionLogin(acc, payload).catch(() => null);
+          if (adopted) {
+            payload = await this.keepNewestClaudeLogin(acc, adopted);
+            nextCredGen = sha256Hex(payload);
+          }
+        }
+
         try {
-          const res = await adapter.fetchUsage(acc, payload, {
+          const usageOpts = {
             offline,
             claudeHeaderProbe: r.settings.claudeHeaderProbe,
             claudeFableProbe: r.settings.claudeFableProbe,
-          });
+          };
+          let res = await adapter.fetchUsage(acc, payload, usageOpts);
+          if (provider === 'claude' && res.quarantined === 'invalid_grant' && !borrowedFromSibling) {
+            // Claude Code may have spent the token first inside the isolated session; the login it wrote there works
+            const recovered = await this.claude
+              .adoptFresherSessionLogin(acc, payload, { waitForRefresh: true })
+              .catch(() => null);
+            if (recovered) {
+              payload = await this.keepNewestClaudeLogin(acc, recovered);
+              nextCredGen = sha256Hex(payload);
+              res = await adapter.fetchUsage(acc, payload, usageOpts);
+            }
+          }
+          const usedPayload = payload; // the retry above reassigns payload, so the closure needs a settled copy
           await this.coordinator.runExclusive(async () => {
             if (!(await this.isProviderFreeOfPendingTx(provider))) {
               return;
             }
             if (borrowedFromSibling) {
-              await this.vault.saveSecret(provider, acc.id, payload);
+              await this.vault.saveSecret(provider, acc.id, usedPayload);
             }
             if (!res.quarantined && (borrowedFromSibling || acc.quarantined || acc.quarantineReason)) {
               await this.registry.mutate((draft) => {
@@ -793,6 +818,12 @@ export class AccountSwitchManager {
               });
             }
           });
+          if (provider === 'claude') {
+            // The isolated session may still hold the login this poll replaced, whose refresh token is now spent
+            await this.claude
+              .pushLoginToSession(acc, res.updatedPayloadSerialized ?? payload)
+              .catch(() => false);
+          }
           await this.usageStore.recordSuccess(provider, acc.id, res.snapshot, {
             leaseId: lease.leaseId,
             generation: lease.generation,
@@ -1194,6 +1225,15 @@ export class AccountSwitchManager {
       let payload = await this.vault.loadSecret(provider, target.id);
       if (!payload) {
         throw new AccswError('credential_not_found', `Missing stored secret for ${accountDisplayLabel(target)}`);
+      }
+      if (provider === 'claude') {
+        // A login the target's isolated session refreshed is the only working copy; the live store must get that one
+        const adopted = await this.claude.adoptFresherSessionLogin(target, payload).catch(() => null);
+        if (adopted) {
+          payload = adopted;
+          await this.vault.saveSecret('claude', target.id, adopted);
+          await this.usageStore.invalidateCredential('claude', target.id, sha256Hex(adopted));
+        }
       }
       if (provider === 'codex' && target.quarantined) {
         const healed = await this.loadRetargetedCodexSiblingPayload(reg, target);
@@ -2575,6 +2615,9 @@ export class AccountSwitchManager {
         shareHistory: opts?.shareHistory ?? reg.settings.claudeShareHistory,
         strictIsolation: Boolean(opts?.strictIsolation),
         executable: opts?.executable,
+        adoptSessionLogin: async (sessionLogin) => {
+          await this.saveFresherClaudeLogin(acc, sessionLogin, true);
+        },
       });
     }
 
@@ -4012,6 +4055,64 @@ export class AccountSwitchManager {
       getCodexSessionLockPath(this.home, tx.accountId),
       executeReconcile,
     );
+  }
+
+  /**
+   * Saves a newer Claude login, refreshed in an isolated session, into the vault and into the live store when the
+   * account is Global. Returns the saved payload, or null when the vault already holds that login or a newer one.
+   */
+  private async saveFresherClaudeLogin(
+    acc: AccountRecord,
+    credentialsRaw: string,
+    invalidateUsage: boolean,
+  ): Promise<string | null> {
+    return this.coordinator.runExclusive(async () => {
+      if (!(await this.isProviderFreeOfPendingTx('claude'))) return null;
+      const vaultRaw = await this.vault.loadSecret('claude', acc.id);
+      if (!vaultRaw) return null;
+      const vaultPayload = JSON.parse(vaultRaw) as ClaudeSlotPayload;
+      if (!isFresherClaudeLogin(credentialsRaw, vaultPayload.credentialsRaw)) return null;
+      const next = JSON.stringify({
+        ...vaultPayload,
+        credentialsRaw: withClaudeOAuthFrom(vaultPayload.credentialsRaw, credentialsRaw),
+      });
+      await this.vault.saveSecret('claude', acc.id, next);
+      if (invalidateUsage) {
+        await this.usageStore.invalidateCredential('claude', acc.id, sha256Hex(next));
+      }
+
+      const reg = await this.registry.load();
+      const current = reg.accounts.find((a) => a.provider === 'claude' && a.id === acc.id);
+      if (current?.quarantined && current.quarantineReason === 'invalid_grant') {
+        // The spent refresh token that earned the quarantine has just been replaced
+        await this.registry.mutate((draft) => {
+          const found = draft.accounts.find((a) => a.provider === 'claude' && a.id === acc.id);
+          if (found) {
+            found.quarantined = false;
+            delete found.quarantineReason;
+            delete found.quarantinedFingerprint;
+          }
+        });
+      }
+      if (reg.providers.claude.activeAccountId === acc.id) {
+        await this.claude.persistActivePayload(acc, next).catch(() => {});
+      }
+      return next;
+    });
+  }
+
+  /**
+   * Saves an adopted session login when it is newer than the vault copy, and returns the newest of the two: another
+   * process may have refreshed the vault meanwhile, which spends the login just read from the session.
+   */
+  private async keepNewestClaudeLogin(acc: AccountRecord, adoptedPayload: string): Promise<string> {
+    const adoptedLogin = (JSON.parse(adoptedPayload) as ClaudeSlotPayload).credentialsRaw;
+    const saved = await this.saveFresherClaudeLogin(acc, adoptedLogin, false).catch(() => null);
+    if (saved) return saved;
+    const latest = await this.vault.loadSecret('claude', acc.id).catch(() => null);
+    if (!latest) return adoptedPayload;
+    const latestLogin = (JSON.parse(latest) as ClaudeSlotPayload).credentialsRaw;
+    return isFresherClaudeLogin(adoptedLogin, latestLogin) ? adoptedPayload : latest;
   }
 
   private async isProviderFreeOfPendingTx(provider: ProviderId): Promise<boolean> {

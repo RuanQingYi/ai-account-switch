@@ -26,6 +26,7 @@ export interface ClaudeOAuthPayload {
   refreshTokenExpiresAt?: number;
   scopes?: string[];
   subscriptionType?: string;
+  accountUuid?: string;
 }
 
 export interface ClaudeOAuthAccountSection {
@@ -71,6 +72,42 @@ export function isClaudeSetupToken(oauth: ClaudeOAuthPayload | null): boolean {
   if (!oauth || oauth.refreshToken) return false;
   if (!Array.isArray(oauth.scopes)) return false;
   return oauth.scopes.length === 1 && oauth.scopes[0] === 'user:inference';
+}
+
+/**
+ * True when `candidateRaw` holds a usable login newer than the one in `currentRaw`. Refresh tokens are single-use, so of
+ * two copies of one login only the copy refreshed last still works, and every refresh moves `expiresAt` forward.
+ */
+export function isFresherClaudeLogin(
+  candidateRaw: string | null | undefined,
+  currentRaw: string | null | undefined,
+): boolean {
+  const candidate = candidateRaw ? extractClaudeOAuthData(candidateRaw) : null;
+  if (!candidate?.accessToken || !candidate.refreshToken || typeof candidate.expiresAt !== 'number') {
+    return false;
+  }
+  if (looksLikeClaudeApiKey(currentRaw)) return false;
+  const current = currentRaw ? extractClaudeOAuthData(currentRaw) : null;
+  if (isClaudeSetupToken(current)) return false;
+  if (!current?.accessToken || !current.refreshToken) return true;
+  if (current.accessToken === candidate.accessToken && current.refreshToken === candidate.refreshToken) {
+    return false;
+  }
+  return typeof current.expiresAt !== 'number' || candidate.expiresAt > current.expiresAt;
+}
+
+/** `baseRaw` with its Claude login replaced by the one in `sourceRaw`; every other key of `baseRaw` is kept. */
+export function withClaudeOAuthFrom(baseRaw: string, sourceRaw: string): string {
+  const oauth = extractClaudeOAuthData(sourceRaw);
+  if (!oauth) return baseRaw;
+  let base: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(baseRaw) as unknown;
+    if (parsed && typeof parsed === 'object') base = parsed as Record<string, unknown>;
+  } catch {
+    // A corrupt copy holds nothing worth keeping
+  }
+  return JSON.stringify({ ...base, claudeAiOauth: oauth });
 }
 
 export function claudeCredentialFingerprint(credentialsRaw: string): string | null {

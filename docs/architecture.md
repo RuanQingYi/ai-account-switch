@@ -47,6 +47,14 @@ Mặc định: `%APPDATA%\accsw` trên Windows, `$XDG_CONFIG_HOME/accsw` (hoặc
 - **Surgical Patching (`claude/credentials.ts`)**: Khi ghi `.credentials.json`, giữ nguyên `SHARED_CREDENTIAL_KEYS` (`mcpOAuth`, `pluginSecrets`, `trustedDeviceToken`, `customApiKeyResponses`, v.v.) từ live store nếu target payload thiếu; trên `.claude.json` chỉ cập nhật `oauthAccount` / `primaryApiKey`, không phá hủy `numStartups`, lịch sử project, hoặc config khác.
 - **Refresh Consume Gate & Seat Tier (`claude/oauth.ts`)**: Gom các request refresh trùng id thành một giao dịch duy nhất; đánh dấu `quarantined: true` khi gặp `invalid_grant`; phân tách nhãn ghế `Standard` / `Premium` cho gói Team/Enterprise; giữ sàn `http-429` exponential backoff (`60s`–`600s`).
 - **Session Isolation (`claude/session.ts`)**: `accsw run claude` khởi chạy với `CLAUDE_CONFIG_DIR` riêng theo tài khoản, hỗ trợ Windows Junction chia sẻ `projects/` và mirror MCP.
+  - Refresh token của Claude chỉ dùng được một lần, nên bản login nào được làm mới sau cùng (`expiresAt` muộn nhất) mới là bản còn dùng được.
+  - Login trong thư mục phiên vì thế được giữ khớp với vault:
+    - khi mở phiên, bản phiên mới hơn được giữ lại và nạp vào vault thay vì bị chép đè;
+    - khi phiên kết thúc, bản được làm mới trong lúc chạy cũng được nạp vào vault;
+    - vòng poll hạn mức nhận bản phiên mới hơn trước khi tự làm mới, rồi đẩy token vừa xoay vào thư mục phiên; nếu bị từ chối với `invalid_grant`, nó đọc lại thư mục phiên dưới khóa và thử lại một lần trước khi cách ly tài khoản;
+    - khi chuyển tài khoản, bản phiên mới hơn được dùng cho hồ sơ mặc định.
+  - Chỉ nhận bản phiên khi nó ghi đúng `accountUuid` của tài khoản (trong login, hoặc trong `.claude.json` của thư mục phiên). Không bao giờ đẩy token vào thư mục phiên đang giữ tài khoản khác.
+  - Mọi lần đọc rồi ghi thư mục phiên đều giữ khóa làm mới của Claude Code: `<dir>/.oauth_refresh.lock` và `<dir>.lock`.
 
 ### OpenAI Codex
 - **Identity Key & Seat Tier (`codex/auth.ts`, `codex/api.ts`)**: Phân tách đa workspace cùng email bằng key `user_id::account_id` (hoặc `org::<org_id>::...` fallback) và hash rút gọn `cx_<sha256>`, đồng thời nhận diện ghế `Standard` / `Premium` cho workspace Business.

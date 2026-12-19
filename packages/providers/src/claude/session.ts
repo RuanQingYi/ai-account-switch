@@ -10,11 +10,17 @@ import {
   withFileLock,
 } from '@accsw/core';
 import {
+  type ClaudeOAuthAccountSection,
   type ClaudeSlotPayload,
+  extractClaudeOAuthData,
+  isFresherClaudeLogin,
   looksLikeClaudeApiKey,
   mergeSharedCredentialFields,
+  readClaudeGlobalConfig,
   readLiveClaudeCredentials,
+  withClaudeOAuthFrom,
 } from './credentials.js';
+import { withClaudeConfigDirLocks } from './locks.js';
 import { getDefaultClaudeConfigHome, getDefaultClaudeGlobalConfigPath } from './paths.js';
 import {
   DIR_LINK,
@@ -37,6 +43,63 @@ export interface ClaudeSessionOptions {
   osSecurity: import('@accsw/core').OsSecurityBackend;
   isDefaultActive: boolean;
   executable?: string;
+  /** Receives a login the session folder holds that is newer than the vault copy. */
+  adoptSessionLogin?: (sessionCredentialsRaw: string) => Promise<void>;
+}
+
+/**
+ * The session folder's own login when it is newer than `vaultCredentialsRaw` and belongs to `account`. Claude Code
+ * refreshes inside the folder and refresh tokens are single-use, so that login is then the only copy that still works.
+ */
+export async function readFresherSessionLogin(
+  sessionDir: string,
+  account: AccountRecord,
+  vaultCredentialsRaw: string,
+): Promise<string | null> {
+  const sessionRaw = await fsp
+    .readFile(path.join(sessionDir, '.credentials.json'), 'utf8')
+    .catch(() => null);
+  if (!sessionRaw || !isFresherClaudeLogin(sessionRaw, vaultCredentialsRaw)) return null;
+  const expected = expectedAccountUuid(account, vaultCredentialsRaw);
+  // Adopt only a login that names this account: a /login inside the folder can put another account there
+  return expected && (await readSessionAccountUuid(sessionDir, sessionRaw)) === expected
+    ? sessionRaw
+    : null;
+}
+
+/** Brings an existing session folder up to the login in `credentialsRaw` when the folder holds an older one. */
+export async function pushClaudeLoginToSession(
+  sessionDir: string,
+  account: AccountRecord,
+  credentialsRaw: string,
+): Promise<boolean> {
+  const file = path.join(sessionDir, '.credentials.json');
+  const current = await fsp.readFile(file, 'utf8').catch(() => null);
+  if (current === null || !isFresherClaudeLogin(credentialsRaw, current)) return false;
+  const expected = expectedAccountUuid(account, credentialsRaw);
+  return withClaudeConfigDirLocks(sessionDir, async () => {
+    const latest = await fsp.readFile(file, 'utf8').catch(() => null);
+    if (latest === null || !isFresherClaudeLogin(credentialsRaw, latest)) return false;
+    const holder = await readSessionAccountUuid(sessionDir, latest);
+    if (expected && holder && holder !== expected) return false; // another account logged in there
+    await atomicWriteFile(file, `${withClaudeOAuthFrom(latest, credentialsRaw)}\n`, 0o600);
+    return true;
+  });
+}
+
+function expectedAccountUuid(account: AccountRecord, credentialsRaw: string): string | undefined {
+  return account.externalIds.accountUuid ?? extractClaudeOAuthData(credentialsRaw)?.accountUuid;
+}
+
+/** The account a session folder's login names: its own `accountUuid`, else the folder's `.claude.json`. */
+async function readSessionAccountUuid(
+  sessionDir: string,
+  sessionRaw: string,
+): Promise<string | undefined> {
+  const fromLogin = extractClaudeOAuthData(sessionRaw)?.accountUuid;
+  if (fromLogin) return fromLogin;
+  const sessionCfg = await readClaudeGlobalConfig(path.join(sessionDir, '.claude.json'));
+  return (sessionCfg?.oauthAccount as ClaudeOAuthAccountSection | undefined)?.accountUuid;
 }
 
 export async function prepareClaudeSessionDir(opts: {
@@ -46,16 +109,30 @@ export async function prepareClaudeSessionDir(opts: {
   shareHistory: boolean;
   liveCredentialsRaw: string | null;
   sourceHome?: string;
+  adoptSessionLogin?: (sessionCredentialsRaw: string) => Promise<void>;
 }): Promise<string> {
   const sessionDir = getAccountSessionDir(opts.home, 'claude', opts.account.id);
   await ensurePrivateDir(sessionDir);
 
-  const mergedCreds = mergeSharedCredentialFields(
-    opts.payload.credentialsRaw,
-    opts.liveCredentialsRaw,
-  );
-  if (!looksLikeClaudeApiKey(mergedCreds)) {
-    await atomicWriteFile(path.join(sessionDir, '.credentials.json'), `${mergedCreds}\n`, 0o600);
+  if (!looksLikeClaudeApiKey(opts.payload.credentialsRaw)) {
+    const seedCredentials = async (): Promise<string | null> => {
+      // A login the folder refreshed after the last launch must survive: seeding the vault copy over it strands it
+      const sessionLogin = await readFresherSessionLogin(
+        sessionDir,
+        opts.account,
+        opts.payload.credentialsRaw,
+      );
+      const login = sessionLogin
+        ? withClaudeOAuthFrom(opts.payload.credentialsRaw, sessionLogin)
+        : opts.payload.credentialsRaw;
+      const mergedCreds = mergeSharedCredentialFields(login, opts.liveCredentialsRaw);
+      await atomicWriteFile(path.join(sessionDir, '.credentials.json'), `${mergedCreds}\n`, 0o600);
+      return sessionLogin;
+    };
+    const sessionLogin = await withClaudeConfigDirLocks(sessionDir, seedCredentials)
+      // The lock only narrows a race with a refresh in progress; it must never block the launch
+      .catch(() => seedCredentials());
+    if (sessionLogin) await opts.adoptSessionLogin?.(sessionLogin).catch(() => {});
   }
 
   // Seed session .claude.json with oauthAccount + mirrored MCP servers from default profile
@@ -407,6 +484,7 @@ export async function launchClaudeSession(opts: ClaudeSessionOptions): Promise<n
     payload: opts.payload,
     shareHistory: opts.shareHistory,
     liveCredentialsRaw: live.raw,
+    adoptSessionLogin: opts.adoptSessionLogin,
   });
 
   const env: NodeJS.ProcessEnv = {
@@ -416,6 +494,15 @@ export async function launchClaudeSession(opts: ClaudeSessionOptions): Promise<n
   try {
     return await spawnPassThrough(bin, opts.args, env);
   } finally {
+    // A login the session refreshed while it ran is the only working copy: hand it to the vault now
+    if (opts.adoptSessionLogin && !looksLikeClaudeApiKey(opts.payload.credentialsRaw)) {
+      const refreshed = await readFresherSessionLogin(
+        sessionDir,
+        opts.account,
+        opts.payload.credentialsRaw,
+      ).catch(() => null);
+      if (refreshed) await opts.adoptSessionLogin(refreshed).catch(() => {});
+    }
     // Notes written during the session reach the default profile without waiting for a next launch
     await syncClaudeProjectMemory(sessionDir, path.resolve(getDefaultClaudeConfigHome())).catch(
       () => {},

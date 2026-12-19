@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   AccswError,
   type AccountRecord,
@@ -7,6 +9,7 @@ import {
   type SwitchResult,
   type UsageSnapshot,
   accountDisplayLabel,
+  getAccountSessionDir,
 } from '@accsw/core';
 import type { CaptureOptions, ProviderAdapter, SwitchOptions, UsageFetchOptions } from '../index.js';
 import {
@@ -15,14 +18,16 @@ import {
   claudeLoginExpiresAtIso,
   extractClaudeOAuthData,
   isClaudeSetupToken,
+  isFresherClaudeLogin,
   looksLikeClaudeApiKey,
   mergeSharedCredentialFields,
   patchClaudeGlobalConfig,
   readClaudeGlobalConfig,
   readLiveClaudeCredentials,
+  withClaudeOAuthFrom,
   writeLiveClaudeCredentials,
 } from './credentials.js';
-import { withClaudeLocks } from './locks.js';
+import { withClaudeConfigDirLocks, withClaudeLocks } from './locks.js';
 import {
   fetchClaudeProfile,
   fetchClaudeUsage,
@@ -30,7 +35,11 @@ import {
   mapClaudeSeatTier,
   refreshClaudeWithGate,
 } from './oauth.js';
-import { launchClaudeSession } from './session.js';
+import {
+  launchClaudeSession,
+  pushClaudeLoginToSession,
+  readFresherSessionLogin,
+} from './session.js';
 
 export class ClaudeAdapter implements ProviderAdapter {
   public readonly id = 'claude' as const;
@@ -433,6 +442,9 @@ export class ClaudeAdapter implements ProviderAdapter {
         if (expectedUuid && oauthAccount?.accountUuid && oauthAccount.accountUuid !== expectedUuid) {
           return; // Active login changed concurrently; do not overwrite another account
         }
+        if (isFresherClaudeLogin(live.raw, updated.credentialsRaw)) {
+          return; // Claude Code refreshed the live login meanwhile; the older copy would strand it
+        }
         const merged = mergeSharedCredentialFields(updated.credentialsRaw, live.raw);
         await writeLiveClaudeCredentials(this.osSecurity, merged);
       },
@@ -449,6 +461,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       shareHistory?: boolean;
       strictIsolation?: boolean;
       executable?: string;
+      adoptSessionLogin?: (sessionCredentialsRaw: string) => Promise<void>;
     },
   ): Promise<number> {
     const payload = JSON.parse(payloadSerialized) as ClaudeSlotPayload;
@@ -462,6 +475,40 @@ export class ClaudeAdapter implements ProviderAdapter {
       osSecurity: this.osSecurity,
       isDefaultActive: opts.isDefaultActive,
       executable: opts.executable,
+      adoptSessionLogin: opts.adoptSessionLogin,
     });
+  }
+
+  /** The vault payload carrying the isolated session's login, when that login is newer and belongs to this account. */
+  async adoptFresherSessionLogin(
+    account: AccountRecord,
+    payloadSerialized: string,
+    opts: { waitForRefresh?: boolean } = {},
+  ): Promise<string | null> {
+    const payload = JSON.parse(payloadSerialized) as ClaudeSlotPayload;
+    if (looksLikeClaudeApiKey(payload.credentialsRaw)) return null;
+    const sessionDir = getAccountSessionDir(this.home, 'claude', account.id);
+    if (!fs.existsSync(path.join(sessionDir, '.credentials.json'))) return null;
+    const read = () => readFresherSessionLogin(sessionDir, account, payload.credentialsRaw);
+    const sessionLogin = opts.waitForRefresh
+      ? // Once Claude Code's refresh lock is ours, a refresh it was making has also been written
+        await withClaudeConfigDirLocks(sessionDir, read).catch(read)
+      : await read();
+    if (!sessionLogin) return null;
+    return JSON.stringify({
+      ...payload,
+      credentialsRaw: withClaudeOAuthFrom(payload.credentialsRaw, sessionLogin),
+    });
+  }
+
+  /** Brings the account's isolated session folder up to the login in `payloadSerialized` when it holds an older one. */
+  async pushLoginToSession(account: AccountRecord, payloadSerialized: string): Promise<boolean> {
+    const payload = JSON.parse(payloadSerialized) as ClaudeSlotPayload;
+    if (looksLikeClaudeApiKey(payload.credentialsRaw)) return false;
+    return pushClaudeLoginToSession(
+      getAccountSessionDir(this.home, 'claude', account.id),
+      account,
+      payload.credentialsRaw,
+    );
   }
 }

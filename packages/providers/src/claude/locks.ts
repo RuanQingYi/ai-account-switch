@@ -6,13 +6,26 @@ const CREDENTIALS_STALENESS_MS = 60_000;
 const CONFIG_STALENESS_MS = 10_000;
 const DEFAULT_TIMEOUT_MS = 9_000;
 
-export function getClaudeOAuthRefreshLockDir(): string {
-  return path.join(getClaudeConfigHome(), '.oauth_refresh.lock');
+export function getClaudeOAuthRefreshLockDir(configHome = getClaudeConfigHome()): string {
+  return path.join(configHome, '.oauth_refresh.lock');
 }
 
-export function getClaudeLegacyCredentialsLockDir(): string {
-  const home = getClaudeConfigHome();
-  return path.join(path.dirname(home), `${path.basename(home)}.lock`);
+export function getClaudeLegacyCredentialsLockDir(configHome = getClaudeConfigHome()): string {
+  return path.join(path.dirname(configHome), `${path.basename(configHome)}.lock`);
+}
+
+/** Takes the locks Claude Code holds while it refreshes the login stored in `configDir`. */
+export async function withClaudeConfigDirLocks<T>(configDir: string, fn: () => Promise<T>): Promise<T> {
+  const lockOpts = {
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    stalenessMs: CREDENTIALS_STALENESS_MS,
+    touchIntervalMs: 3000,
+  };
+  return withDirectoryLock(
+    getClaudeOAuthRefreshLockDir(configDir),
+    () => withDirectoryLock(getClaudeLegacyCredentialsLockDir(configDir), fn, lockOpts),
+    lockOpts,
+  );
 }
 
 export function getClaudeConfigLockDir(): string {
