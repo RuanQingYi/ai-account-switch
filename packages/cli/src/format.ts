@@ -155,6 +155,10 @@ function formatResetKinds(cards: ResetCreditCardView[] | undefined): string[] {
 
   for (const card of cards) {
     if (card.status !== 'available' || (card.resetsLeft ?? 1) <= 0) continue;
+    if (card.kind) {
+      pushKind(card.kind === 'full' ? 'Full' : normalizeResetKind(card.kind));
+      continue;
+    }
     const before = kinds.length;
     for (const c of card.clears ?? []) {
       pushKind(normalizeResetKind(c));

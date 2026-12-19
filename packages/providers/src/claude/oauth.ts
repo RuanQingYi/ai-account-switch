@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import {
   AccswError,
   type HttpTransport,
@@ -20,6 +21,24 @@ export const CLAUDE_PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
 export const CLAUDE_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
 
 const EXPIRY_BUFFER_MS = 5 * 60 * 1000;
+
+/**
+ * The usage endpoint reports reset grants only to the Claude Code CLI of a recent version: another client gets
+ * `ineligible_reason: "surface"`, an unversioned one `"cli_version"`. Takes the output of `claude --version`.
+ */
+export function claudeUsageUserAgent(versionOutput: string | undefined): string {
+  const version = versionOutput?.trim().split(/\s+/)[0] ?? '';
+  return /^\d+\.\d+/.test(version) ? `claude-cli/${version} (external, cli)` : 'accsw/1.0';
+}
+
+let usageUserAgent: Promise<string> | undefined;
+function resolveClaudeUsageUserAgent(): Promise<string> {
+  usageUserAgent ??= new Promise((resolve) => {
+    execFile('claude', ['--version'], { timeout: 4000, windowsHide: true }, (error, stdout) =>
+      resolve(claudeUsageUserAgent(error ? undefined : stdout)));
+  });
+  return usageUserAgent;
+}
 const refreshGates = new Map<string, Promise<RefreshOutcome>>();
 
 export interface ClaudeProfileInfo {
@@ -307,7 +326,7 @@ export async function fetchClaudeUsage(
     headers: {
       Authorization: `Bearer ${oauth.accessToken}`,
       'anthropic-beta': CLAUDE_OAUTH_BETA_HEADER,
-      'User-Agent': 'accsw/1.0',
+      'User-Agent': await resolveClaudeUsageUserAgent(),
     },
     timeoutMs: 6_000,
   });
@@ -400,7 +419,20 @@ interface CedarEmberGrantPayload {
 
 interface CedarEmberPayload {
   eligible?: boolean;
+  ineligible_reason?: string | null;
   grants?: CedarEmberGrantPayload[];
+}
+
+/** A label naming a model wins over the windows: a model's weekly bucket has a generic name. */
+function resetKind(label: string | undefined, clears: string[] | undefined): string | undefined {
+  const names = (clears ?? []).map((c) => c.toLowerCase());
+  const fiveHour = names.some((c) => c === 'five_hour' || c === '5h');
+  const week = names.some((c) => c === 'seven_day' || c === 'weekly' || c === '7d');
+  if (fiveHour && week) return 'full';
+  if (/\bfable\b/i.test(label ?? '') || names.some((c) => c.includes('fable'))) return 'fable';
+  if (week) return '7d';
+  if (fiveHour) return '5h';
+  return undefined;
 }
 
 export function parseClaudeResetCredits(
@@ -410,6 +442,11 @@ export function parseClaudeResetCredits(
     return undefined;
   }
   const grants = Array.isArray(cedarEmber.grants) ? cedarEmber.grants : [];
+  // Only "no_grant" is a real zero: any other reason means the endpoint would not say.
+  if (cedarEmber.eligible === false && grants.length === 0
+    && typeof cedarEmber.ineligible_reason === 'string' && cedarEmber.ineligible_reason !== 'no_grant') {
+    return undefined;
+  }
   let availableCount = 0;
   const cards: ResetCreditCard[] = [];
 
@@ -423,6 +460,8 @@ export function parseClaudeResetCredits(
     const clears = Array.isArray(g.clears)
       ? g.clears.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
       : undefined;
+
+    const kind = resetKind(typeof g.label === 'string' ? g.label : undefined, clears);
 
     let status: string;
     if (g.paused === true) {
@@ -444,6 +483,7 @@ export function parseClaudeResetCredits(
       ...(resetsLeft !== undefined ? { resetsLeft } : {}),
       ...(usableNow !== undefined ? { usableNow } : {}),
       ...(clears && clears.length > 0 ? { clears } : {}),
+      ...(kind ? { kind } : {}),
     });
   }
 

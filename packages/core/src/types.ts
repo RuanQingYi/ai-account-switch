@@ -58,6 +58,8 @@ export interface ResetCreditCard {
   resetsLeft?: number;
   usableNow?: boolean;
   clears?: string[];
+  /** What the credit resets: 'full' (5-hour + week), '5h', '7d' or a model name such as 'fable'. */
+  kind?: string;
 }
 
 export interface UsageSnapshot {

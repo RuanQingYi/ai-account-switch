@@ -11,6 +11,7 @@ import {
   mapClaudePlanLabel,
   mapClaudeSeatTier,
   mergeSharedCredentialFields,
+  claudeUsageUserAgent,
   parseClaudeResetCredits,
   patchClaudeGlobalConfig,
   prepareClaudeSessionDir,
@@ -365,6 +366,7 @@ describe('ClaudeAdapter & Claude mechanics', () => {
           resetsLeft: 1,
           usableNow: true,
           clears: ['fable'],
+          kind: 'fable',
         },
         {
           id: 'grant-used-7d',
@@ -374,6 +376,7 @@ describe('ClaudeAdapter & Claude mechanics', () => {
           resetsLeft: 0,
           usableNow: false,
           clears: ['seven_day'],
+          kind: '7d',
         },
         {
           id: 'grant-paused-5h',
@@ -383,9 +386,34 @@ describe('ClaudeAdapter & Claude mechanics', () => {
           resetsLeft: 2,
           usableNow: false,
           clears: ['five_hour'],
+          kind: '5h',
         },
       ],
     });
+  });
+
+  it('asks the usage endpoint as the installed Claude Code CLI, which is the only client it reports grants to', () => {
+    expect(claudeUsageUserAgent('2.1.353 (Claude Code)\n')).toBe('claude-cli/2.1.353 (external, cli)');
+    expect(claudeUsageUserAgent(undefined)).toBe('accsw/1.0');
+    expect(claudeUsageUserAgent('command not found')).toBe('accsw/1.0');
+  });
+
+  it('reports unknown, not zero, when the endpoint withholds grants, and names what each grant resets', () => {
+    expect(parseClaudeResetCredits({ eligible: false, ineligible_reason: 'surface', grants: [] })).toBeUndefined();
+    expect(parseClaudeResetCredits({ eligible: false, ineligible_reason: 'cli_version', grants: [] })).toBeUndefined();
+    expect(parseClaudeResetCredits({ eligible: false, ineligible_reason: 'no_grant', grants: [] }))
+      .toEqual({ availableCount: 0, cards: [] });
+    const kinds = parseClaudeResetCredits({
+      eligible: true,
+      grants: [
+        { id: 'a', label: 'New model launch: one Fable reset', clears: ['five_hour', 'seven_day_overage_included'], resets_left: 1, usable_now: true },
+        { id: 'b', label: 'Full reset', clears: ['five_hour', 'seven_day'], resets_left: 1, usable_now: true },
+        { id: 'c', clears: ['five_hour'], resets_left: 1, usable_now: true },
+        { id: 'd', clears: ['seven_day'], resets_left: 1, usable_now: true },
+      ],
+    });
+    expect(kinds?.availableCount).toBe(4);
+    expect(kinds?.cards?.map((card) => card.kind)).toEqual(['fable', 'full', '5h', '7d']);
   });
 
   it('handles empty cedar_ember grants and missing cedar_ember payload', () => {
