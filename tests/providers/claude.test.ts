@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type HttpTransport, MemoryOsSecurityBackend, getAccswHome } from '../../packages/core/src/index.js';
 import {
   AccountSwitchManager,
@@ -455,6 +455,54 @@ describe('ClaudeAdapter & Claude mechanics', () => {
     const row = state.providers.claude.accounts[0]!;
     expect(row.usage?.plan).toBe('Team');
     expect(row.usage?.seatTier).toBe('Premium');
+  });
+
+  it('follows a seat moved from Premium to Standard after the login was saved', async () => {
+    const home = path.join(getAccswHome(), 'claude-seat-move-test');
+    const claudeDir = path.join(home, 'live-claude');
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = claudeDir;
+    await fsp.mkdir(claudeDir, { recursive: true });
+    await fsp.writeFile(path.join(claudeDir, '.credentials.json'), makeClaudeCreds('at-move', 'rt-move'));
+    await fsp.writeFile(
+      path.join(claudeDir, '.claude.json'),
+      JSON.stringify({ oauthAccount: {
+        accountUuid: 'u-move', emailAddress: 'm@org.test', organizationUuid: 'org-m', organizationType: 'claude_team',
+        seatTier: 'team_tier_1', userRateLimitTier: 'default_claude_max_5x',
+      } }),
+    );
+
+    let seat = { seat_tier: 'team_tier_1', rate_limit_tier: 'default_claude_max_5x' };
+    let profileCalls = 0;
+    const mockHttp: HttpTransport = {
+      async request(url) {
+        if (url.includes('/profile')) {
+          profileCalls += 1;
+          return { status: 200, headers: {}, body: JSON.stringify({
+            account: { uuid: 'u-move', email: 'm@org.test' },
+            organization: { uuid: 'org-m', organization_type: 'claude_team', ...seat },
+          }) };
+        }
+        return { status: 200, headers: {}, body: JSON.stringify({
+          five_hour: { utilization: 15, resets_at: '2026-11-30T10:00:00Z' },
+          seven_day: { utilization: 40, resets_at: '2026-12-05T00:00:00Z' },
+        }) };
+      },
+    };
+    const mgr = new AccountSwitchManager({ home: path.join(home, 'accsw'), osSecurity: new MemoryOsSecurityBackend(), http: mockHttp });
+    expect((await mgr.captureCurrentAccount('claude')).seatTier).toBe('Premium');
+    const seatNow = async () => (await mgr.getState({ refresh: true, forceRefresh: true })).providers.claude.accounts[0]!;
+    expect((await seatNow()).usage?.seatTier).toBe('Premium');
+
+    seat = { seat_tier: 'team_standard', rate_limit_tier: 'default_raven' };
+    const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60_000);
+    const moved = await seatNow().finally(() => later.mockRestore());
+    expect(moved.usage?.seatTier).toBe('Standard');
+    expect(moved.account.seatTier).toBe('Standard');
+    // Inside the 10 minutes the profile is not asked again, and the saved login's old seat must not win.
+    const calls = profileCalls;
+    expect((await seatNow()).usage?.seatTier).toBe('Standard');
+    expect(profileCalls).toBe(calls);
   });
 
   it('SS-01 & SS-02: hashes Claude session dirs against ID collisions and safely unlinks junction when shareHistory=false', async () => {

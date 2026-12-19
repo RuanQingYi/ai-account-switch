@@ -367,11 +367,17 @@ export class ClaudeAdapter implements ProviderAdapter {
       typeof oa?.organizationType === 'string' ? oa.organizationType : account.plan,
     );
     const isOrgPlan = account.plan === 'Team' || account.plan === 'Enterprise';
+    // An admin can move a seat between Standard and Premium at any time, and the saved login keeps
+    // the seat it had when it was captured: ask the profile again once the last check is 10 minutes old.
+    const seatCheckedAtRaw = account.metadata?.seatCheckedAt;
+    const seatCheckedAtMs = typeof seatCheckedAtRaw === 'string' ? Date.parse(seatCheckedAtRaw) : NaN;
+    const seatStale =
+      isOrgPlan && (!account.seatTier || !Number.isFinite(seatCheckedAtMs) || Date.now() - seatCheckedAtMs >= 600_000);
     const needsProfilePlan =
       !account.plan ||
       /^[a-z]+$/.test(account.plan) ||
       (account.plan === 'Max 5x' && Boolean(account.externalIds.organizationUuid)) ||
-      (isOrgPlan && !account.seatTier && !localSeatTier);
+      seatStale;
     let profileSeatTier: string | undefined;
     if (needsProfilePlan && activeOauth?.accessToken && !isClaudeSetupToken(activeOauth)) {
       const profile = await fetchClaudeProfile(activeOauth.accessToken, this.http);
@@ -383,7 +389,8 @@ export class ClaudeAdapter implements ProviderAdapter {
     if (account.plan && !snapshot.plan) snapshot.plan = account.plan;
     const resolvedPlan = snapshot.plan ?? account.plan;
     if (resolvedPlan === 'Team' || resolvedPlan === 'Enterprise') {
-      const seatTier = profileSeatTier ?? localSeatTier ?? account.seatTier;
+      // The registry holds the last profile answer; the saved login's own fields are only a first guess.
+      const seatTier = profileSeatTier ?? account.seatTier ?? localSeatTier;
       if (seatTier) snapshot.seatTier = seatTier;
     }
 
