@@ -11,6 +11,8 @@ import {
   launchCodexApp,
   normalizeCodexSeatTier,
   parseCodexAuthJson,
+  reconcileRefreshedCodexLiveAuth,
+  reconcileCodexSessionBeforeLaunch,
   readLocalCodexRolloutUsage,
   retargetCodexAuthWorkspace,
 } from '../../packages/providers/src/index.js';
@@ -57,6 +59,66 @@ function makeCodexAuth(opts: {
 }
 
 describe('CodexAdapter & Codex mechanics', () => {
+  it('preserves direct workspace login across personal imports, live refresh and stale isolated sessions', async () => {
+    const home = path.join(getAccswHome(), 'direct-workspace');
+    process.env.CODEX_HOME = path.join(home, 'live');
+    const mgr = new AccountSwitchManager({
+      home, osSecurity: new MemoryOsSecurityBackend(),
+      http: { async request() { return { status: 404, headers: {}, body: '{}' }; } },
+    });
+    const user = { email: 'dev@example.test', userId: 'dev' };
+    const workspace = makeCodexAuth({ ...user, accountId: 'ws', planType: 'team' });
+    const free = makeCodexAuth({ ...user, accountId: 'own', planType: 'free', expOffsetSec: 7200 });
+    const borrowed = retargetCodexAuthWorkspace(free, 'ws');
+    const business = await mgr.importCodexAuthRaw(workspace, { activateLive: false, alias: 'Studio' });
+    const personal = await mgr.importCodexAuthRaw(free, { activateLive: false });
+    expect(await mgr.vault.loadSecret('codex', business.id) === workspace).toBe(true);
+    await expect(mgr.importCodexAuthRaw(borrowed, { activateLive: false })).rejects.toThrow(/workspace/i);
+    expect(await mgr.vault.loadSecret('codex', business.id) === workspace).toBe(true);
+    expect((await mgr.registry.load()).providers.codex.activeAccountId).toBe(personal.id);
+    expect(reconcileRefreshedCodexLiveAuth({
+      expectedRecordKey: business.externalIds.recordKey, vaultPayloadSerialized: workspace,
+      livePayloadSerialized: borrowed,
+    })).toBeNull();
+    const opts = { home, accountId: business.id, expectedRecordKey: business.externalIds.recordKey };
+    await reconcileCodexSessionBeforeLaunch({ ...opts, authRaw: borrowed });
+    const result = await reconcileCodexSessionBeforeLaunch({ ...opts, authRaw: workspace });
+    expect(result.action).toBe('synced_vault');
+    const session = await fsp.readFile(path.join(result.sessionHome, 'auth.json'), 'utf8');
+    expect(parseCodexAuthJson(session).plan).toBe('Business');
+    expect(await mgr.vault.loadSecret('codex', personal.id) === free).toBe(true);
+  });
+
+  it('repairs only the chosen Business slot, rejects personal and unrelated identities and keeps the active profile', async () => {
+    const home = path.join(getAccswHome(), 'scoped-login');
+    process.env.CODEX_HOME = path.join(home, 'live');
+    const mgr = new AccountSwitchManager({
+      home, osSecurity: new MemoryOsSecurityBackend(),
+      http: { async request() { return { status: 404, headers: {}, body: '{}' }; } },
+    });
+    const user = { email: 'test@example.test', userId: 'user' };
+    const business = makeCodexAuth({ ...user, accountId: 'ws', planType: 'team' });
+    const free = makeCodexAuth({ ...user, accountId: 'own', planType: 'free' });
+    const target = await mgr.importCodexAuthRaw(business, { activateLive: false, alias: 'Studio' });
+    const active = await mgr.importCodexAuthRaw(free, { activateLive: false });
+    const borrowed = retargetCodexAuthWorkspace(free, 'ws');
+    await mgr.vault.saveSecret('codex', target.id, borrowed);
+    const opts = { workspaceAccount: target.id };
+    for (const raw of [free, borrowed, makeCodexAuth({ ...user, accountId: 'other', planType: 'team' }),
+      makeCodexAuth({ ...user, userId: 'other', accountId: 'ws', planType: 'team' })]) {
+      await expect(mgr.importCodexAuthRaw(raw, opts)).rejects.toThrow(/workspace/i);
+    }
+    expect(await mgr.vault.loadSecret('codex', target.id) === borrowed).toBe(true);
+    const repaired = await mgr.importCodexAuthRaw(business, opts);
+    expect(repaired.id).toBe(target.id);
+    expect(repaired.alias).toBe('Studio');
+    const reg = await mgr.registry.load();
+    expect(reg.providers.codex.activeAccountId).toBe(active.id);
+    expect(reg.accounts).toHaveLength(2);
+    expect(await mgr.vault.loadSecret('codex', target.id) === business).toBe(true);
+    await expect(fsp.stat(path.join(process.env.CODEX_HOME, 'auth.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('distinguishes multi-workspace accounts under same user and supports CPA + reset credits', async () => {
     const home = path.join(getAccswHome(), 'codex-test-1');
     const codexHome = path.join(home, 'codex-live');
@@ -408,14 +470,8 @@ describe('CodexAdapter & Codex mechanics', () => {
       sessionId: 'authsess_same',
       expOffsetSec: 3600,
     });
-    const staleBizSeed = makeCodexAuth({
-      email: 'anchor@company.com',
-      userId: 'user-anchor',
-      accountId: 'ws-biz',
-      planType: 'team',
-      sessionId: 'authsess_old',
-      expOffsetSec: 1800,
-    });
+    // A discovered workspace uses the personal session from the start. Independent logins stay separate.
+    const staleBizSeed = retargetCodexAuthWorkspace(personalInit, 'ws-biz');
 
     const mockHttp: HttpTransport = {
       async request(url, opts) {

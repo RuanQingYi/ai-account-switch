@@ -259,7 +259,16 @@ export function convertStandardCodexAuthToCpaJson(authRaw: string): string {
 }
 
 export function isCodexBusinessPinnedToken(parsed: ParsedCodexAuth): boolean {
-  return parsed.plan === 'Business' || parsed.accessTokenPlan === 'Business';
+  return parsed.plan === 'Business' || parsed.accessTokenPlan === 'Business' ||
+    parsed.plan === 'Enterprise' || parsed.accessTokenPlan === 'Enterprise';
+}
+
+// A workspace header alone cannot change the signed plan that Codex uses to expose tools.
+export function hasDirectCodexWorkspaceLogin(parsed: ParsedCodexAuth): boolean {
+  return parsed.authMode === 'chatgpt' && Boolean(parsed.chatgptAccountId) &&
+    (parsed.plan === 'Business' || parsed.plan === 'Enterprise') &&
+    parsed.idTokenAccountId === parsed.chatgptAccountId &&
+    (!parsed.accessTokenAccountId || parsed.accessTokenAccountId === parsed.chatgptAccountId);
 }
 
 export function normalizeCodexSeatTier(raw?: string): string | undefined {
@@ -325,6 +334,7 @@ export function reconcileRefreshedCodexLiveAuth(opts: {
   }
 
   if (liveParsed.authMode !== 'chatgpt' || vaultParsed.authMode !== 'chatgpt') return null;
+  if (hasDirectCodexWorkspaceLogin(vaultParsed) && !hasDirectCodexWorkspaceLogin(liveParsed)) return null;
 
   const liveExp = liveParsed.accessTokenExpiresAt ? Date.parse(liveParsed.accessTokenExpiresAt) : 0;
   const vaultExp = vaultParsed.accessTokenExpiresAt ? Date.parse(vaultParsed.accessTokenExpiresAt) : 0;

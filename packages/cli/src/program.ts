@@ -395,6 +395,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
     .description('Sign in to a new account and store it in accsw')
     .option('--alias <alias>', 'Short alias for this account')
     .option('--device-auth', 'Use device auth flow for Codex')
+    .option('--workspace-account <id>', 'Reconnect this Codex workspace without changing the global login')
     .option('--gcp', 'Sign in with Google Cloud PayGo scopes (Antigravity)')
     .option('--project <id>', 'GCP project ID')
     .option('--region <region>', 'GCP region (global|us|eu)', 'global')
@@ -409,6 +410,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           opts: {
             alias?: string;
             deviceAuth?: boolean;
+            workspaceAccount?: string;
             gcp?: boolean;
             project?: string;
             region?: string;
@@ -418,6 +420,9 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           },
         ) => {
           const provider = requireProvider(providerRaw);
+          if (opts.workspaceAccount !== undefined && provider !== 'codex') {
+            throw new AccswError('usage', '--workspace-account requires Codex');
+          }
           if (provider === 'claude') {
             await new Promise<void>((resolve, reject) => {
               const child = spawn('claude', ['auth', 'login'], { stdio: 'inherit' });
@@ -433,6 +438,16 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
           }
 
           if (provider === 'codex') {
+            let workspaceId: string | undefined;
+            if (opts.workspaceAccount !== undefined) {
+              const target = (await manager.registry.load()).accounts.find(
+                (a) => a.provider === 'codex' && a.authMethod === 'chatgpt' && a.id === opts.workspaceAccount,
+              );
+              workspaceId = target?.externalIds.chatgptAccountId;
+              if (!workspaceId || !/^[a-zA-Z0-9_-]+$/.test(workspaceId)) {
+                throw new AccswError('usage', 'Unknown Codex workspace account.');
+              }
+            }
             // Isolate `codex login` in an empty temporary CODEX_HOME so codex.exe does not revoke the active ~/.codex/auth.json token.
             const tempCodexHome = await fsp.mkdtemp(path.join(os.tmpdir(), 'accsw-codex-login-'));
             try {
@@ -440,6 +455,7 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
                 'login',
                 '-c',
                 'cli_auth_credentials_store="file"',
+                ...(workspaceId ? ['-c', `forced_chatgpt_workspace_id="${workspaceId}"`] : []),
                 ...(opts.deviceAuth ? ['--device-auth'] : []),
               ];
               await new Promise<void>((resolve, reject) => {
@@ -463,7 +479,8 @@ export function buildProgram(manager = new AccountSwitchManager()): Command {
               }
               const acc = await manager.importCodexAuthRaw(raw, {
                 alias: opts.alias,
-                activateLive: true,
+                workspaceAccount: opts.workspaceAccount,
+                activateLive: !workspaceId,
               });
               if (opts.json) emitJsonSuccess('login', { account: acc });
               else process.stdout.write(`${await renderCapturedAccountBox('codex', acc)}\n`);

@@ -13,7 +13,7 @@ import {
   getLocksDir,
   withFileLock,
 } from '@accsw/core';
-import { parseCodexAuthJson } from './auth.js';
+import { hasDirectCodexWorkspaceLogin, parseCodexAuthJson } from './auth.js';
 import {
   DIR_LINK,
   contains,
@@ -468,6 +468,10 @@ export async function reconcileCodexSessionBeforeLaunch(opts: {
       return await finishWithPid('synced_vault', vaultFp);
     };
 
+    // A previous personal session may have a longer expiry than a new workspace sign-in.
+    if (hasDirectCodexWorkspaceLogin(vaultParsed) && !hasDirectCodexWorkspaceLogin(sessionParsed)) {
+      return await syncVaultToSession();
+    }
     if (opts.resolveConflict === 'session') {
       return requestAdopt();
     }

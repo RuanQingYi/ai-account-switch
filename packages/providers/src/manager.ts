@@ -64,6 +64,7 @@ import {
   codexAccountIdFromRecordKey,
   getCodexAuthPath,
   getCodexHome,
+  hasDirectCodexWorkspaceLogin,
   isCodexBusinessPinnedToken,
   parseCodexAuthJson,
   retargetCodexAuthWorkspace,
@@ -75,6 +76,7 @@ import {
   isCodexAuthStrictlyNewer,
   readCodexSessionAuthFile,
   readCodexSessionManifest,
+  reconcileCodexSessionBeforeLaunch,
   registerCodexSessionPidInDir,
   writeCodexSessionManifest,
 } from './codex/daemon.js';
@@ -560,6 +562,10 @@ export class AccountSwitchManager {
     const updatedIds: string[] = [];
     for (const sib of siblings) {
       const targetAcctId = sib.externalIds.chatgptAccountId!;
+      if (!sib.quarantined) {
+        const previous = await this.vault.loadSecret('codex', sib.id);
+        if (previous && hasDirectCodexWorkspaceLogin(parseCodexAuthJson(previous))) continue;
+      }
       const retargeted = retargetCodexAuthWorkspace(sourcePayloadSerialized, targetAcctId);
       await this.vault.saveSecret('codex', sib.id, retargeted);
       await this.usageStore.invalidateCredential('codex', sib.id, sha256Hex(retargeted));
@@ -569,6 +575,7 @@ export class AccountSwitchManager {
     if (draftToMutate) {
       for (const acc of draftToMutate.accounts) {
         if (acc.provider === 'codex' && updatedIds.includes(acc.id)) {
+          if (parsed.accessTokenExpiresAt) acc.loginExpiresAt = parsed.accessTokenExpiresAt;
           acc.quarantined = false;
           delete acc.quarantineReason;
         }
@@ -579,6 +586,7 @@ export class AccountSwitchManager {
     await this.registry.mutate((draft) => {
       for (const acc of draft.accounts) {
         if (acc.provider === 'codex' && updatedIds.includes(acc.id)) {
+          if (parsed.accessTokenExpiresAt) acc.loginExpiresAt = parsed.accessTokenExpiresAt;
           acc.quarantined = false;
           delete acc.quarantineReason;
         }
@@ -638,7 +646,6 @@ export class AccountSwitchManager {
         if (!existing.displayName && ws.name) existing.displayName = ws.name;
         if (ws.plan && existing.plan !== ws.plan) existing.plan = ws.plan;
         if (ws.planExpiresAt) existing.planExpiresAt = ws.planExpiresAt;
-        if (sourceAccount.loginExpiresAt) existing.loginExpiresAt = sourceAccount.loginExpiresAt;
         if (seatTier) {
           existing.seatTier = seatTier;
           existing.metadata = { ...existing.metadata, seatCheckedAt: nowIso };
@@ -951,6 +958,7 @@ export class AccountSwitchManager {
   public async importCodexAuthRaw(
     raw: string,
     opts?: {
+      workspaceAccount?: string;
       alias?: string;
       emailOverride?: string;
       activateLive?: boolean;
@@ -966,16 +974,34 @@ export class AccountSwitchManager {
       });
       return await this.registry.mutate(async (reg) => {
         const slot = this.registry.nextSlot(reg, 'codex');
+        const target = opts?.workspaceAccount === undefined ? undefined :
+          reg.accounts.find((a) => a.provider === 'codex' && a.id === opts.workspaceAccount);
+        if (opts?.workspaceAccount !== undefined) {
+          const login = parseCodexAuthJson(raw);
+          if (!target || target.authMethod !== 'chatgpt' ||
+              !hasDirectCodexWorkspaceLogin(login) ||
+              login.chatgptAccountId !== target.externalIds.chatgptAccountId ||
+              login.chatgptUserId !== target.externalIds.chatgptUserId ||
+              codexAccountIdFromRecordKey(login.recordKey!) !== target.id) {
+            throw new AccswError('credential_error', 'Sign in to the selected Business workspace with the same user. No account was changed.');
+          }
+        }
         const captured = await this.codex.buildAccountFromAuthRaw(raw, {
           slot,
-          alias: opts?.alias,
-          emailOverride: opts?.emailOverride,
+          alias: target ? undefined : opts?.alias,
+          emailOverride: target ? undefined : opts?.emailOverride,
         });
-        return this.commitCapturedCodexOrProvider(reg, 'codex', captured);
+        return this.commitCapturedCodexOrProvider(reg, 'codex', captured, !target);
       });
     });
 
-    if (opts?.activateLive !== false) {
+    if (opts?.workspaceAccount !== undefined) {
+      // Keep active processes undisturbed. An idle isolated home can use the new sign-in immediately.
+      await reconcileCodexSessionBeforeLaunch({
+        home: this.home, accountId: saved.id, authRaw: raw, expectedRecordKey: saved.externalIds.recordKey,
+        resolveConflict: 'vault',
+      });
+    } else if (opts?.activateLive !== false) {
       const codexHome = getCodexHome();
       await atomicWriteFile(getCodexAuthPath(codexHome), raw, 0o600);
       await coordinateCodexDaemon({
@@ -1012,6 +1038,7 @@ export class AccountSwitchManager {
     reg: RegistryData,
     provider: ProviderId,
     captured: { account: AccountRecord; payloadSerialized: string },
+    activate = true,
   ): Promise<AccountRecord> {
     if (provider === 'antigravity') {
       const matched = findMatchingAntigravityAccount(reg.accounts, captured.account);
@@ -1022,11 +1049,20 @@ export class AccountSwitchManager {
         };
       }
     }
+    // A stale isolated home can be imported directly, bypassing sibling and live reconciliation.
+    if (provider === 'codex' && captured.account.authMethod === 'chatgpt' &&
+        !hasDirectCodexWorkspaceLogin(parseCodexAuthJson(captured.payloadSerialized)) &&
+        reg.accounts.some((a) => a.provider === provider && a.id === captured.account.id && !a.quarantined)) {
+      const existing = await this.vault.loadSecret(provider, captured.account.id);
+      if (existing && hasDirectCodexWorkspaceLogin(parseCodexAuthJson(existing))) {
+        throw new AccswError('credential_error', 'This import would replace a direct workspace sign-in with a personal login. Sign in to the workspace instead.');
+      }
+    }
     captured.account.quarantined = false;
     delete captured.account.quarantineReason;
 
     const saved = this.registry.upsertAccount(reg, captured.account);
-    if (!reg.providers[provider].manualGlobalAccountId || reg.providers[provider].manualGlobalAccountId === saved.id) {
+    if (activate && (!reg.providers[provider].manualGlobalAccountId || reg.providers[provider].manualGlobalAccountId === saved.id)) {
       this.registry.setActiveAccount(reg, provider, saved.id);
     }
     await this.vault.saveSecret(provider, saved.id, captured.payloadSerialized);
@@ -1256,6 +1292,10 @@ export class AccountSwitchManager {
 
       const saveOutgoing = async (liveSerialized: string) => {
         if (activeId) {
+          if (provider === 'codex' && !hasDirectCodexWorkspaceLogin(parseCodexAuthJson(liveSerialized))) {
+            const previous = await this.vault.loadSecret(provider, activeId);
+            if (previous && hasDirectCodexWorkspaceLogin(parseCodexAuthJson(previous))) return;
+          }
           await this.vault.saveSecret(provider, activeId, liveSerialized);
           if (provider === 'codex') {
             const activeAcc = reg.accounts.find((a) => a.provider === 'codex' && a.id === activeId);
