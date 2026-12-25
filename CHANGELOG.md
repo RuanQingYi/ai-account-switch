@@ -4,6 +4,25 @@ All notable changes to `accsw` are documented in this file.
 
 The format follows Keep a Changelog conventions and semantic versioning.
 
+## [1.2.3] — 2026-12-26
+
+### Added
+
+- **Per-account sessions use your normal configuration:** `accsw run claude` sessions now get the default profile's `CLAUDE.md`, rules, settings, keybindings, skills, agents, commands, output styles and plugins; `accsw run codex` sessions get the default `config.toml`, `hooks.json`, `AGENTS.md`, skills, rules and marketplace caches. Files made inside a session home are never replaced.
+- **Claude project memory is shared between the session homes** at session start and end; losers of a conflict go to a trash folder and nothing is deleted when the sync record is damaged.
+- **Reset grants name what they reset** (full, 5h, 7d or one model), read the way the installed Claude Code CLI reads them.
+
+### Fixed
+
+- **Isolated Claude logins stay in step with the vault:** the freshest of the vault, default profile and session login wins, so a refresh in one place no longer signs the others out.
+- **Codex:** direct workspace sign-ins are preserved, a single profile can be reconnected safely, and session homes share the machine's sandbox setup.
+- **Auto-switch:** owner priority and manual Global pins are honored, Business goes before Plus, expired resets are normalized, and a temporary Plus is chosen from verified account-scoped quotas.
+- **Claude:** both default-profile state files follow the switched account, and a Team seat is checked again every 10 minutes.
+
+### Changed
+
+- The package metadata no longer holds a personal e-mail address.
+
 ## [1.2.2] — 2026-12-06
 
 ### Fixed & Added
