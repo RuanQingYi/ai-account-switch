@@ -50,11 +50,13 @@
 
 > **Yêu cầu trên máy đích:** Node.js `>= 22.0.0` (kèm `npm`).
 
-### Nhanh nhất (qua npm)
+### Nhanh nhất (bản dựng sẵn)
 
 ```bash
-npm install -g accsw
+npm install -g --allow-remote=all https://github.com/RuanQingYi/ai-account-switch/releases/download/v1.2.3/accsw-1.2.3.tgz
 ```
+
+npm 12 trở lên cần `--allow-remote`. Bản mới hơn nằm ở [trang Releases](https://github.com/RuanQingYi/ai-account-switch/releases). Gói này không có trên kho npm.
 
 ### Cài trực tiếp từ GitHub (khi repo đang để Private)
 

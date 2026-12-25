@@ -51,11 +51,13 @@ Developers juggling multiple plans across **Claude Code**, **OpenAI Codex**, and
 
 > **Requirement:** Node.js `>= 22.0.0` (`npm` included).
 
-### Quickest (via npm)
+### Quickest (prebuilt release)
 
 ```bash
-npm install -g accsw
+npm install -g --allow-remote=all https://github.com/RuanQingYi/ai-account-switch/releases/download/v1.2.3/accsw-1.2.3.tgz
 ```
+
+npm 12+ needs `--allow-remote`. Newer versions are on the [Releases page](https://github.com/RuanQingYi/ai-account-switch/releases). The package is not on the npm registry.
 
 ### From GitHub (Private Repo / Pre-Release Testing)
 
